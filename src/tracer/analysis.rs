@@ -316,7 +316,8 @@ impl SymbolResolver {
                 meta.len()
             )));
         }
-        let bytes = fs::read(path)?;
+        let mut bytes = fs::read(path)?;
+        crate::loader::elf::normalize_elf_for_parsing(&mut bytes);
         let elf = Elf::parse(&bytes).map_err(|e| {
             EmuError::InvalidElf(format!("解析 ELF 符号文件 `{}` 失败: {e}", path.display()))
         })?;

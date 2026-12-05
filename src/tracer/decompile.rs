@@ -39,7 +39,8 @@ pub fn load_elf_rodata_segments(
     base_addr: u64,
 ) -> crate::error::EmuResult<Vec<RodataSegment>> {
     const MAX_RODATA_SEG_BYTES: usize = 64 * 1024 * 1024;
-    let bytes = std::fs::read(elf_path)?;
+    let mut bytes = std::fs::read(elf_path)?;
+    crate::loader::elf::normalize_elf_for_parsing(&mut bytes);
     let elf = goblin::elf::Elf::parse(&bytes)
         .map_err(|e| crate::error::EmuError::InvalidElf(format!("解析 ELF 失败: {e}")))?;
     let min_vaddr = elf
@@ -108,7 +109,8 @@ pub fn resolve_elf_rodata_base(
         })
         .or(explicit_base)
         .or_else(|| {
-            let bytes = std::fs::read(elf_path).ok()?;
+            let mut bytes = std::fs::read(elf_path).ok()?;
+            crate::loader::elf::normalize_elf_for_parsing(&mut bytes);
             let elf = goblin::elf::Elf::parse(&bytes).ok()?;
             if elf.header.e_type == goblin::elf::header::ET_EXEC {
                 elf.program_headers
