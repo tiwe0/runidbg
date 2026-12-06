@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bad64::{ArrSpec, Imm, Instruction, Operand, Reg, Shift};
 
+use crate::loader::elf::prepare_elf_bytes;
 use crate::tracer::reader::TraceReader;
 use crate::tracer::record::{ExtKind, ExtRecord, HleTraceEvent};
 use crate::tracer::taint::{
@@ -40,7 +41,8 @@ pub fn load_elf_rodata_segments(
 ) -> crate::error::EmuResult<Vec<RodataSegment>> {
     const MAX_RODATA_SEG_BYTES: usize = 64 * 1024 * 1024;
     let bytes = std::fs::read(elf_path)?;
-    let elf = goblin::elf::Elf::parse(&bytes)
+    let prepared = prepare_elf_bytes(&bytes);
+    let elf = goblin::elf::Elf::parse(&prepared)
         .map_err(|e| crate::error::EmuError::InvalidElf(format!("解析 ELF 失败: {e}")))?;
     let min_vaddr = elf
         .program_headers
@@ -109,7 +111,8 @@ pub fn resolve_elf_rodata_base(
         .or(explicit_base)
         .or_else(|| {
             let bytes = std::fs::read(elf_path).ok()?;
-            let elf = goblin::elf::Elf::parse(&bytes).ok()?;
+            let prepared = prepare_elf_bytes(&bytes);
+            let elf = goblin::elf::Elf::parse(&prepared).ok()?;
             if elf.header.e_type == goblin::elf::header::ET_EXEC {
                 elf.program_headers
                     .iter()
