@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use goblin::elf::Elf;
 
 use crate::error::{EmuError, EmuResult};
+use crate::loader::elf::prepare_elf_bytes;
 use crate::tracer::reader::TraceReader;
 use crate::tracer::record::{ExtKind, ExtRecord, EXT_MEM_FLAG_FROM_HLE};
 
@@ -317,7 +318,8 @@ impl SymbolResolver {
             )));
         }
         let bytes = fs::read(path)?;
-        let elf = Elf::parse(&bytes).map_err(|e| {
+        let prepared = prepare_elf_bytes(&bytes);
+        let elf = Elf::parse(&prepared).map_err(|e| {
             EmuError::InvalidElf(format!("解析 ELF 符号文件 `{}` 失败: {e}", path.display()))
         })?;
 

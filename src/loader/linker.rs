@@ -15,7 +15,8 @@ use crate::backend::CpuBackend;
 use crate::cpu::{CpuContext, RET_MAGIC_ADDR};
 use crate::error::{EmuError, EmuResult};
 use crate::loader::elf::{
-    compute_phdr_vaddr, extract_dynsyms, extract_init_array, map_pt_load_segments, LoadedModule,
+    compute_phdr_vaddr, extract_dynsyms, extract_init_array, map_pt_load_segments, repair_elf_metadata,
+    LoadedModule,
 };
 use crate::loader::trampoline::{HleBuiltin, TrampolineTable};
 use crate::memory::{align_up, MemoryManager, PAGE_SIZE};
@@ -424,13 +425,15 @@ impl DynamicLinker {
         &mut self,
         uc: &mut B,
         mem: &mut MemoryManager,
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
         name: String,
         is_system_lib: bool,
         staged: &mut Vec<StagedModule>,
         inserted_keys: &mut Vec<String>,
         inserted_aliases: &mut Vec<String>,
     ) -> EmuResult<()> {
+        // 兼容被加壳/内存转储工具篡改元数据的 ELF（如 e_shstrndx 指向整文件 NOBITS 段）。
+        repair_elf_metadata(&mut bytes);
         let elf = Elf::parse(&bytes)?;
         if !elf.is_64 || elf.header.e_machine != EM_AARCH64 {
             return Err(EmuError::InvalidElf(format!(
