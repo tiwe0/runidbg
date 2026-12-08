@@ -7,7 +7,7 @@
 `Rust + unidbg + ... = runidbg`
 
 <p>
-  <a href="https://github.com/tiwe0/runidbg/releases/latest"><img src="https://img.shields.io/badge/release-v0.6.1-FF6B2C?style=flat-square" alt="Release v0.6.1" /></a>
+  <a href="https://github.com/tiwe0/runidbg/releases/latest"><img src="https://img.shields.io/badge/release-v0.6.2-FF6B2C?style=flat-square" alt="Release v0.6.2" /></a>
   <img src="https://img.shields.io/badge/Rust-2021-E6522C?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/Target-Android%20ARM64-34D399?style=flat-square&logo=android&logoColor=white" alt="Android ARM64" />
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
@@ -87,7 +87,7 @@ runidbg-cli mcp        --cwd .                                                  
 
 ---
 
-## `runidbg-zygisk`: On-Device 1:1 Zero-Copy Hybrid Tracing (v0.6.1 · Unicorn + Optional QBDI)
+## `runidbg-zygisk`: On-Device 1:1 Zero-Copy Hybrid Tracing (v0.6.2 · Unicorn + Optional QBDI + Dual-Mode Frida Integration)
 
 When a target `.so` is guarded by deep Android environment checks (Binder, Keystore/TEE, device fingerprinting, or intricate JNI callbacks) that are costly to stub offline, `runidbg-zygisk` brings the `runidbg` engine directly inside the live Android app process: **only the target `.so` and its app-private `DT_NEEDED` dependencies (including Split APKs) execute inside Unicorn 2.1 over a 1:1 zero-copy view of real process memory, while `libc`/`libart`/`JNIEnv` calls and `SVC #0` syscalls transparently escape to the real Android runtime and kernel**.
 
@@ -112,7 +112,7 @@ flowchart LR
 
 ### 3-Step On-Device Quick Start
 
-1. **Flash the module**: Download `runidbg-zygisk-v0.6.1.zip` (1.3 MB, standard Unicorn) or `runidbg-zygisk-qbdi-v0.6.1.zip` (2.8 MB, Unicorn + QBDI dual-backend with per-hook `"backend"`, `"mode": "probe"`, and register/memory/string trigger filters) from [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) (or build from source with `./scripts/build-zygisk.sh [--with-qbdi]`), flash in Magisk / KernelSU / APatch, and reboot.
+1. **Flash the module**: Download `runidbg-zygisk-v0.6.2.zip` (1.3 MB, standard Unicorn) or `runidbg-zygisk-qbdi-v0.6.2.zip` (2.8 MB, Unicorn + QBDI dual-backend with per-hook `"backend"`, `"mode": "probe"`, and register/memory/string trigger filters) from [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) — or grab standalone `librunidbg_agent-v0.6.2.so` / `librunidbg_agent-qbdi-v0.6.2.so` for zero-Zygisk Frida loading (or build from source with `./scripts/build-zygisk.sh [--agent] [--with-qbdi]`), flash in Magisk / KernelSU / APatch, and reboot.
 2. **Edit `/data/adb/runidbg/config.json`** (root-only, fetched via Companion; leave `package_name` empty to keep the module dormant; set `start_paused: true` to wait for a manual `start` toggle):
    ```json
    {
@@ -145,7 +145,12 @@ flowchart LR
    scripts/zygisk-trace.sh trace +0x120be0                  # Switch target hook back to full .rtrace recording
    scripts/zygisk-trace.sh stop                             # Pause recording (native passthrough, zero max_hits consumed)
    scripts/zygisk-trace.sh reset                            # Reset hit/dedup counters and start recording
-   scripts/zygisk-trace.sh triage                           # Binary-safe adb exec-out pull + runidbg-cli triage
+   scripts/zygisk-trace.sh triage                           # Binary-safe pull + runidbg-cli triage
+
+   # Frida integration (Scheme A: Zygisk 0 ms ctrl.shm; Scheme B: standalone no-Zygisk librunidbg_agent.so)
+   scripts/zygisk-trace.sh frida com.example.target -- -l my_hook.js
+   ./scripts/build-zygisk.sh --agent                        # Build standalone librunidbg_agent.so (add --with-qbdi for QBDI)
+   scripts/zygisk-trace.sh agent dist/librunidbg_agent-v0.6.2.so com.example.target ./config.json -- -l my_hook.js
    ```
 
 > Verified end-to-end on real **Android 15 (SDK 35, APatch + Zygisk Next 1.5.2)** hardware: Scudo TBI + Bionic IFUNC + live `SVC #0` probe bit-exact decompilation (`verify=PASS`), plus live injection into `com.android.settings` hooking `/system/lib64/libz.so!crc32` (`paciasp` prologue + hardware `crc32b`) and `inflateInit2_` across concurrent threads with zero crashes and seamless post-`max_hits` native fallback. See the [Full Guide §11](./docs/GUIDE.md#11-runidbg-zygisk-真机进程内混合-tracev051).
@@ -172,7 +177,7 @@ flowchart LR
 | Document | Covers |
 | :--- | :--- |
 | [**Full Guide (中文)**](./docs/GUIDE.md) | Backend builds & signing, `runidbg-zygisk` on-device hybrid tracing, QuickJS API, `good64` assembler & Inline Hook, Trace / Taint / Slice-to-C / Diff / VM, `.rtape` time-travel & GDB RSP |
-| [**AI Agent Skill**](./skills/runidbg/SKILL.md) | Standard `v0.6.1` agent skill package for Antigravity / Claude / Cursor / Codex (`npx skills add tiwe0/runidbg`), covering offline/on-device tracing, VMP & crypto playbooks, and 41 MCP tools |
+| [**AI Agent Skill**](./skills/runidbg/SKILL.md) | Standard `v0.6.2` agent skill package for Antigravity / Claude / Cursor / Codex (`npx skills add tiwe0/runidbg`), covering offline/on-device Zygisk & Frida tracing, VMP & crypto playbooks, and 41 MCP tools |
 | [**GitHub Releases**](https://github.com/tiwe0/runidbg/releases) | Prebuilt desktop binaries for all platforms, `runidbg-zygisk` flashable zip + `SHA256SUMS.txt` |
 
 ---

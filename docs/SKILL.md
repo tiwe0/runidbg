@@ -2,7 +2,7 @@
 name: runidbg
 description: >-
   Reverse-engineer, emulate, trace, and deobfuscate Android ARM64 (aarch64)
-  native shared libraries (.so) using runidbg v0.6.1 (runidbg-cli, QuickJS
+  native shared libraries (.so) using runidbg v0.6.2 (runidbg-cli, QuickJS
   scripting, MCP server, and runidbg-zygisk on-device Unicorn/QBDI tracer).
 ---
 

@@ -457,8 +457,8 @@ impl HybridConfig {
         if path.is_empty() {
             return false;
         }
-        // 绝不把 runidbg_zygisk 自身纳入模拟
-        if path.contains("librunidbg_zygisk") || path.contains("runidbg_zygisk") {
+        // 绝不把 runidbg_zygisk / runidbg_agent 自身纳入模拟
+        if path.contains("runidbg_zygisk") || path.contains("runidbg_agent") {
             return false;
         }
         // 显式强制原生逃逸表具有最高优先级

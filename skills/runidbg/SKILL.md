@@ -2,7 +2,7 @@
 name: runidbg
 description: >-
   Reverse-engineer, emulate, trace, and deobfuscate Android ARM64 (aarch64)
-  native shared libraries (.so) using runidbg v0.6.1 (runidbg-cli, QuickJS
+  native shared libraries (.so) using runidbg v0.6.2 (runidbg-cli, QuickJS
   scripting, MCP server, and runidbg-zygisk on-device Unicorn/QBDI tracer).
   Use when emulating Android .so libraries offline, capturing live on-device
   traces with register/memory/string filters or hot-controlled probes, or
@@ -13,7 +13,7 @@ description: >-
 
 # runidbg — Android ARM64 Emulation & Trace Analysis Skill
 
-Use `runidbg` (v0.6.1) to analyze stripped, obfuscated, or VMP-protected **Android ARM64 (`aarch64`) `.so` libraries** through a repeatable, evidence-driven workflow—either **100% offline** on macOS/Linux or **on-device** via `runidbg-zygisk`.
+Use `runidbg` (v0.6.2) to analyze stripped, obfuscated, or VMP-protected **Android ARM64 (`aarch64`) `.so` libraries** through a repeatable, evidence-driven workflow—either **100% offline** on macOS/Linux or **on-device** via `runidbg-zygisk` / Frida `librunidbg_agent.so`.
 
 ---
 

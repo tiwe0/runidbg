@@ -1,4 +1,5 @@
 //! Zygisk API v4 C ABI 入口与 Root Companion 安全 IPC 守护服务
+#![cfg_attr(feature = "agent", allow(dead_code))]
 //!
 //! 安全与稳定性设计：
 //! 1. **严格 Zygisk API v4 ABI**：`AppSpecializeArgs` 精确 17 字段（136B），`register_module` 接收可变指针并校验返回值；
@@ -869,7 +870,7 @@ fn open_app_owned_directory_fd(dir: &Path, dir_mode: u32) -> io::Result<OwnedDir
 }
 
 /// 内存切片直接原子落盘（用于 app 私有缓存降级路径，权限 `0700`/`0600`）
-fn write_rtrace_atomically(
+pub(crate) fn write_rtrace_atomically(
     dir: &Path,
     safe_filename: &str,
     payload: &[u8],
@@ -1288,6 +1289,20 @@ unsafe extern "C" fn on_post_app_specialize(
         if ctrl_trimmed.is_empty() || ctrl_is_privileged {
             rt.set_control_file(effective_local_ctrl.clone());
         }
+        // 自动挂载 `<app_cache>/runidbg/ctrl.shm`（0ms 零延迟共享内存控制页，供 Frida 脚本无需导出符号精准单次触发）
+        if let Some(ref dir) = fallback_dir {
+            let shm_path = PathBuf::from(dir).join("ctrl.shm");
+            match rt.attach_control_shm(&shm_path) {
+                Ok(_) => log_info(&format!(
+                    "control shm ready: {} (0ms in-process trigger)",
+                    shm_path.display()
+                )),
+                Err(err) => log_warn(&format!(
+                    "control shm init skipped for {}: {err}",
+                    shm_path.display()
+                )),
+            }
+        }
         log_info(&format!(
             "control switch configured for `{proc_name}`: start_paused={} companion={} local_control={}",
             cfg.start_paused,
@@ -1446,6 +1461,7 @@ unsafe extern "C" fn on_post_server_specialize(
 ///
 /// # Safety
 /// 由 Zygisk 框架传入有效的 `ApiTable*` 与 `JNIEnv*`。
+#[cfg(not(feature = "agent"))]
 #[no_mangle]
 pub unsafe extern "C" fn zygisk_module_entry(api: *mut ApiTable, env: *mut c_void) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1492,6 +1508,7 @@ pub unsafe extern "C" fn zygisk_module_entry(api: *mut ApiTable, env: *mut c_voi
 ///
 /// # Safety
 /// 由 Zygisk 框架传入已连接的 Unix 域套接字 `client_fd`。
+#[cfg(not(feature = "agent"))]
 #[no_mangle]
 pub unsafe extern "C" fn zygisk_companion_entry(client_fd: c_int) {
     if client_fd < 0 {

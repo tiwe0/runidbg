@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 # runidbg-zygisk 真机一键辅助脚本：
-# 自动兼容 Companion `output_dir` 与 APatch/Zygisk 回退路径 `/data/user/0/<pkg>/cache/runidbg/`，
+# 自动兼容 Companion `output_dir` 与 APatch/Zygisk/Agent 回退路径 `/data/user/<user_id>/<pkg>/cache/runidbg/`，
 # 支持清旧轨迹、热启停与单 Hook 热切换（start/stop/reset/probe/trace/enable/disable/cmd）、
+# Frida 方案 A（Zygisk + 0ms ctrl.shm）与方案 B（免 Zygisk 独立 librunidbg_agent.so）、
 # 二进制安全一键拉取 `.rtrace` 以及联动 `runidbg-cli triage`。
 set -euo pipefail
 
 ADB_ARGS=()
 CONFIG_REMOTE="/data/adb/runidbg/config.json"
+USER_ID="0"
 
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/zygisk-trace.sh [-s <serial>] [-c <remote_config>] <command> [args...]
+  scripts/zygisk-trace.sh [-s <serial>] [-u <user_id>] [-c <config_path>] <command> [args...]
 
 Commands:
-  clean   [pkg]                   清理真机 output_dir 与 /data/user/0/<pkg>/cache/runidbg/ 下的旧 .rtrace
+  clean   [pkg]                   清理真机 output_dir 与 app cache 下的旧 .rtrace 与 ctrl.shm
   start   [pkg]                   向 Root control_file 与 app cache control 同时写入 start（热开启录制）
   stop    [pkg]                   向 Root control_file 与 app cache control 同时写入 stop（热暂停录制）
   reset   [pkg]                   向 Root control_file 与 app cache control 同时写入 reset（清零命中与去重计数）
@@ -23,14 +25,21 @@ Commands:
   enable  <hook_pat> [pkg]        运行期启用匹配 Hook（无需重启 App，如: enable '*'）
   disable <hook_pat> [pkg]        运行期停用匹配 Hook（无需重启 App）
   cmd     "<directive>" [pkg]     直接发送自定义多行控制指令（如: cmd "probe *\ntrace +0x1264b0\nstart"）
-  pull    [pkg] [local_dir]       合并拉取 output_dir 与 app cache 下的全部 .rtrace（默认 ./traces_<pkg>）
+  pull    [pkg] [local_dir]       合并拉取 output_dir、latest_dir.txt 与 app cache 下的全部 .rtrace
   launch  [pkg]                   clean + force-stop + monkey 启动目标 App
+  frida   [pkg] [-- frida参数...] 方案 A: clean + force-stop 后用 frida -U -f 拉起 App 并自动注入 scripts/frida-runidbg.js
+  frida-attach [pkg] [-- args...] 方案 A: frida -p <pid> 附加已运行 App 并自动注入 scripts/frida-runidbg.js
+  agent   <agent.so> [pkg] [cfg] [-- frida参数...]
+                                  方案 B: 免 Zygisk 推送 librunidbg_agent.so 到 App 沙盒并用 frida -f 拉起自动加载
+  agent-attach <agent.so> [pkg] [cfg] [-- frida参数...]
+                                  方案 B: 免 Zygisk 推送 librunidbg_agent.so 并通过 frida -p <pid> 附加已运行 App 自动加载
   status  [pkg]                   查看真机配置、控制开关、进程 PID、latest_dir 与已落盘 .rtrace 列表
   triage  [pkg] [local_dir]       一键 pull 后自动执行 `runidbg-cli triage` 汇总
 
 Options:
   -s <serial>                     指定 adb 设备序列号
-  -c <remote_config_path>         指定真机 config.json 路径（默认 /data/adb/runidbg/config.json）
+  -u <user_id>                    指定 Android 多用户/双开/工作资料 User ID（默认 0）
+  -c <config_path>                指定 config.json 路径（支持本地文件或真机路径，默认 /data/adb/runidbg/config.json）
 EOF
 }
 
@@ -44,9 +53,17 @@ while [[ $# -gt 0 ]]; do
       ADB_ARGS+=("-s" "$2")
       shift 2
       ;;
+    -u)
+      if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+        echo "error: -u 需要指定非负整数 user_id（如 0、10、999）" >&2
+        exit 1
+      fi
+      USER_ID="$2"
+      shift 2
+      ;;
     -c)
       if [[ $# -lt 2 || -z "$2" ]]; then
-        echo "error: -c 需要指定远程 config.json 路径" >&2
+        echo "error: -c 需要指定 config.json 路径" >&2
         exit 1
       fi
       CONFIG_REMOTE="$2"
@@ -89,10 +106,9 @@ su_run() {
   adb_run shell "su -c '${escaped}'" | tr -d '\r'
 }
 
-read_cfg_field() {
-  local key="$1"
-  local raw
-  raw="$(su_run "cat \"$CONFIG_REMOTE\" 2>/dev/null" || true)"
+read_json_field_from_text() {
+  local raw="$1"
+  local key="$2"
   if [[ -z "$raw" ]]; then
     return 0
   fi
@@ -107,6 +123,21 @@ except Exception:
   else
     printf '%s' "$raw" | grep -oE "\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -n1 | sed -E 's/^[^:]*:[[:space:]]*"([^"]*)"$/\1/'
   fi
+}
+
+read_cfg_raw() {
+  if [[ -f "$CONFIG_REMOTE" ]]; then
+    cat "$CONFIG_REMOTE"
+  else
+    su_run "cat \"$CONFIG_REMOTE\" 2>/dev/null" || true
+  fi
+}
+
+read_cfg_field() {
+  local key="$1"
+  local raw
+  raw="$(read_cfg_raw)"
+  read_json_field_from_text "$raw" "$key"
 }
 
 resolve_pkg() {
@@ -142,6 +173,10 @@ resolve_control_file() {
   printf '%s' "$cf"
 }
 
+app_data_root() {
+  printf '/data/user/%s/%s' "$USER_ID" "$1"
+}
+
 write_control_cmd() {
   local pkg="$1"
   local directive="$2"
@@ -150,14 +185,17 @@ write_control_cmd() {
   b64="$(printf '%b\n' "$directive" | base64 | tr -d '\r\n')"
   local root_ctrl
   root_ctrl="$(resolve_control_file)"
-  local cache_dir="/data/user/0/${pkg}/cache/runidbg"
+  local app_root
+  app_root="$(app_data_root "$pkg")"
+  local cache_root="${app_root}/cache"
+  local cache_dir="${cache_root}/runidbg"
   local cache_ctrl="${cache_dir}/control"
   local uid
-  uid="$(su_run "stat -c %u \"/data/user/0/${pkg}\" 2>/dev/null" || true)"
+  uid="$(su_run "stat -c %u \"${app_root}\" 2>/dev/null" || true)"
 
   # 单次 su_run 原子落盘 Root + App Cache 两路控制文件，消除双写入时间窗导致的重复触发
-  if [[ -n "$uid" ]]; then
-    su_run "mkdir -p \"$(dirname "$root_ctrl")\" \"$cache_dir\" && printf '%s' \"$b64\" | base64 -d > \"$root_ctrl\" && chmod 644 \"$root_ctrl\" && cp \"$root_ctrl\" \"$cache_ctrl\" && chown ${uid}:${uid} \"$cache_dir\" \"$cache_ctrl\" && chmod 700 \"$cache_dir\" && chmod 600 \"$cache_ctrl\""
+  if [[ "$uid" =~ ^[0-9]+$ ]]; then
+    su_run "mkdir -p \"$(dirname "$root_ctrl")\" \"$cache_dir\" && printf '%s' \"$b64\" | base64 -d > \"$root_ctrl\" && chmod 644 \"$root_ctrl\" && cp \"$root_ctrl\" \"$cache_ctrl\" && chown ${uid}:${uid} \"$cache_root\" \"$cache_dir\" \"$cache_ctrl\" && chmod 700 \"$cache_dir\" && chmod 600 \"$cache_ctrl\" && (restorecon -R \"$cache_dir\" 2>/dev/null || chcon --reference=\"$app_root\" \"$cache_dir\" \"$cache_ctrl\" 2>/dev/null || true)"
   else
     su_run "mkdir -p \"$(dirname "$root_ctrl")\" \"$cache_dir\" && printf '%s' \"$b64\" | base64 -d > \"$root_ctrl\" && chmod 644 \"$root_ctrl\" && cp \"$root_ctrl\" \"$cache_ctrl\" && chmod 644 \"$cache_ctrl\""
   fi
@@ -170,11 +208,29 @@ do_clean() {
   local pkg="$1"
   local out_dir
   out_dir="$(resolve_output_dir)"
-  local cache_dir="/data/user/0/${pkg}/cache/runidbg"
-  su_run "rm -f \"${out_dir}\"/*.rtrace \"${cache_dir}\"/*.rtrace 2>/dev/null || true"
-  echo "==> 已清理旧 .rtrace:"
+  local cache_dir
+  cache_dir="$(app_data_root "$pkg")/cache/runidbg"
+  local latest_dir
+  latest_dir="$(su_run "cat \"${cache_dir}/latest_dir.txt\" 2>/dev/null" | head -n 1 || true)"
+  su_run "rm -f \"${out_dir}\"/*.rtrace \"${cache_dir}\"/*.rtrace \"${cache_dir}/ctrl.shm\" 2>/dev/null || true"
+  if [[ -n "$latest_dir" && "$latest_dir" != "$out_dir" && "$latest_dir" != "$cache_dir" && "$latest_dir" == /* ]]; then
+    su_run "rm -f \"${latest_dir}\"/*.rtrace \"${latest_dir}/ctrl.shm\" 2>/dev/null || true"
+  fi
+  echo "==> 已清理旧 .rtrace 与 ctrl.shm:"
   echo "    - ${out_dir}"
   echo "    - ${cache_dir}"
+}
+
+clear_stale_shm_after_stop() {
+  local pkg="$1"
+  local cache_dir
+  cache_dir="$(app_data_root "$pkg")/cache/runidbg"
+  local latest_dir
+  latest_dir="$(su_run "cat \"${cache_dir}/latest_dir.txt\" 2>/dev/null" | head -n 1 || true)"
+  su_run "rm -f \"${cache_dir}/ctrl.shm\" 2>/dev/null || true"
+  if [[ -n "$latest_dir" && "$latest_dir" != "$cache_dir" && "$latest_dir" == /* ]]; then
+    su_run "rm -f \"${latest_dir}/ctrl.shm\" 2>/dev/null || true"
+  fi
 }
 
 do_pull() {
@@ -182,19 +238,25 @@ do_pull() {
   local dest="${2:-./traces_${pkg}}"
   local out_dir
   out_dir="$(resolve_output_dir)"
-  local cache_dir="/data/user/0/${pkg}/cache/runidbg"
+  local cache_dir
+  cache_dir="$(app_data_root "$pkg")/cache/runidbg"
+  local latest_dir
+  latest_dir="$(su_run "cat \"${cache_dir}/latest_dir.txt\" 2>/dev/null" | head -n 1 || true)"
   mkdir -p "$dest"
 
   local dirs=("$out_dir")
   if [[ "$cache_dir" != "$out_dir" ]]; then
     dirs+=("$cache_dir")
   fi
+  if [[ -n "$latest_dir" && "$latest_dir" == /* && "$latest_dir" != "$out_dir" && "$latest_dir" != "$cache_dir" ]]; then
+    dirs+=("$latest_dir")
+  fi
 
   local tmp_meta
   tmp_meta="$(mktemp)"
   trap 'rm -f "$tmp_meta"' RETURN
 
-  # 收集两处目录的 (mtime, remote_path, basename)，按同名保留最新 mtime 去重
+  # 收集所有目录的 (mtime, remote_path, basename)，按同名保留最新 mtime 去重
   for remote_dir in "${dirs[@]}"; do
     local lines
     lines="$(su_run "for f in \"${remote_dir}\"/*.rtrace; do [ -f \"\$f\" ] || continue; mt=\$(stat -c %Y \"\$f\" 2>/dev/null || echo 0); printf '%s\t%s\t%s\n' \"\$mt\" \"\$f\" \"\$(basename \"\$f\")\"; done" || true)"
@@ -206,17 +268,24 @@ do_pull() {
   if [[ -s "$tmp_meta" ]]; then
     local deduped
     deduped="$(sort -t $'\t' -k3,3 -k1,1nr "$tmp_meta" | awk -F '\t' '!seen[$3]++ { print $2 "\t" $3 }')"
-    while IFS=$'\t' read -r remote_path bn; do
+    while IFS=$'\t' read -r -u 3 remote_path bn; do
       [[ -z "$remote_path" || -z "$bn" ]] && continue
-      local escaped_path
-      escaped_path="$(sh_sq_escape "$remote_path")"
-      # 使用 `adb exec-out` 原始二进制管道，避免 PTY \r\n 转换破坏 Zstd .rtrace 归档
-      adb_run exec-out "su -c 'cat \"${escaped_path}\"'" > "${dest}/${bn}"
+      local stage_tmp="/data/local/tmp/.runidbg_pull_$$_${pulled}.rtrace"
+      # 通过 cp + chmod 644 + adb pull 规避 Magisk/APatch/KernelSU `su -c` 分配 PTY 将 \n 转为 \r\n 破坏二进制归档；
+      # 使用 FD 3 与 `</dev/null` 防止 `adb shell`/`adb pull` 吞掉外层 while 循环的后续文件行
+      if su_run "cp \"${remote_path}\" \"${stage_tmp}\" && chmod 644 \"${stage_tmp}\"" </dev/null; then
+        adb_run pull "${stage_tmp}" "${dest}/${bn}" </dev/null >/dev/null
+        su_run "rm -f \"${stage_tmp}\" 2>/dev/null || true" </dev/null
+      else
+        su_run "rm -f \"${stage_tmp}\" 2>/dev/null || true" </dev/null
+        echo "  [warn] 拉取失败，跳过: ${remote_path}" >&2
+        continue
+      fi
       local sz
       sz="$(wc -c < "${dest}/${bn}" | tr -d ' ')"
       echo "  [pulled] ${bn} (${sz} B) <- $(dirname "$remote_path")"
       pulled=$((pulled + 1))
-    done <<< "$deduped"
+    done 3<<< "$deduped"
   fi
   echo "==> 共拉取 ${pulled} 份 .rtrace 至 ${dest}"
 }
@@ -251,17 +320,188 @@ case "$CMD" in
   launch)
     PKG="$(resolve_pkg "${1:-}")"
     do_clean "$PKG"
-    adb_run shell "am force-stop ${PKG}"
+    adb_run shell "am force-stop --user ${USER_ID} ${PKG}"
+    clear_stale_shm_after_stop "$PKG"
     adb_run logcat -c
     adb_run shell "monkey -p ${PKG} -c android.intent.category.LAUNCHER 1" >/dev/null
     echo "==> 已清理旧轨迹并启动 ${PKG}"
     ;;
+  frida|frida-attach)
+    if ! command -v frida >/dev/null 2>&1; then
+      echo "error: 未找到 frida CLI，请先安装 (pip install frida-tools 或 uvx --from frida-tools frida)" >&2
+      exit 1
+    fi
+    PKG_ARG=""
+    if [[ $# -gt 0 && "$1" != "--" && "$1" != -* ]]; then
+      PKG_ARG="$1"
+      shift
+    fi
+    if [[ "${1:-}" == "--" ]]; then
+      shift
+    fi
+    PKG="$(resolve_pkg "$PKG_ARG")"
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    FRIDA_BRIDGE="${SCRIPT_DIR}/frida-runidbg.js"
+    FRIDA_DEV_ARGS=("-U")
+    if [[ ${#ADB_ARGS[@]} -ge 2 && "${ADB_ARGS[0]}" == "-s" ]]; then
+      FRIDA_DEV_ARGS=("-D" "${ADB_ARGS[1]}")
+    fi
+    if [[ "$CMD" == "frida" ]]; then
+      do_clean "$PKG"
+      adb_run shell "am force-stop --user ${USER_ID} ${PKG}"
+      clear_stale_shm_after_stop "$PKG"
+      adb_run logcat -c
+      echo "==> [方案 A] 使用 frida -f 拉起 ${PKG}（Zygisk 自动注入 + 0ms ctrl.shm 联动）..."
+      exec frida "${FRIDA_DEV_ARGS[@]}" -f "$PKG" -l "$FRIDA_BRIDGE" "$@"
+    else
+      PID="$(adb_run shell "pidof -s ${PKG} 2>/dev/null || pidof ${PKG} 2>/dev/null || true" | tr -d '\r' | awk '{print $1}')"
+      if [[ -z "$PID" ]]; then
+        echo "error: 目标进程 ${PKG} 当前未运行，请改用 frida 命令拉起" >&2
+        exit 1
+      fi
+      echo "==> [方案 A] 使用 frida 附加到运行中进程 ${PKG} (PID=${PID}，0ms ctrl.shm 联动)..."
+      exec frida "${FRIDA_DEV_ARGS[@]}" -p "$PID" -l "$FRIDA_BRIDGE" "$@"
+    fi
+    ;;
+  agent|agent-attach)
+    if ! command -v frida >/dev/null 2>&1; then
+      echo "error: 未找到 frida CLI，请先安装 (pip install frida-tools 或 uvx --from frida-tools frida)" >&2
+      exit 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+      echo "error: ${CMD} 子命令依赖 python3 生成 Frida 引导脚本" >&2
+      exit 1
+    fi
+    LOCAL_AGENT="${1:-}"
+    if [[ -z "$LOCAL_AGENT" || ! -f "$LOCAL_AGENT" ]]; then
+      echo "error: 用法: scripts/zygisk-trace.sh ${CMD} <librunidbg_agent.so> [pkg] [local_config.json] [-- frida参数...]" >&2
+      exit 1
+    fi
+    shift
+    PKG_ARG=""
+    LOCAL_CFG=""
+    # 兼容 `agent lib.so ./config.json`（省略 pkg）与 `agent lib.so com.app ./config.json` 两种写法
+    if [[ $# -gt 0 && "$1" != "--" && "$1" != -* ]]; then
+      if [[ -f "$1" ]]; then
+        LOCAL_CFG="$1"
+      else
+        PKG_ARG="$1"
+      fi
+      shift
+    fi
+    if [[ -z "$LOCAL_CFG" && $# -gt 0 && "$1" != "--" && "$1" != -* ]]; then
+      if [[ ! -f "$1" ]]; then
+        echo "error: 指定的本地配置文件不存在: $1" >&2
+        exit 1
+      fi
+      LOCAL_CFG="$1"
+      shift
+    fi
+    if [[ "${1:-}" == "--" ]]; then
+      shift
+    fi
+    if [[ -z "$PKG_ARG" && -n "$LOCAL_CFG" ]]; then
+      PKG_ARG="$(read_json_field_from_text "$(cat "$LOCAL_CFG")" "package_name")"
+    fi
+    PKG="$(resolve_pkg "$PKG_ARG")"
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    FRIDA_BRIDGE="${SCRIPT_DIR}/frida-runidbg.js"
+    APP_ROOT="$(app_data_root "$PKG")"
+    CACHE_ROOT="${APP_ROOT}/cache"
+    CACHE_DIR="${CACHE_ROOT}/runidbg"
+    REMOTE_AGENT="${CACHE_DIR}/librunidbg_agent.so"
+    TMP_PUSH="/data/local/tmp/.runidbg_agent_push_$$.so"
+    UID_NUM="$(su_run "stat -c %u \"${APP_ROOT}\" 2>/dev/null" || true)"
+    if [[ ! "$UID_NUM" =~ ^[0-9]+$ ]]; then
+      echo "error: 找不到应用沙盒目录 ${APP_ROOT}（或无法读取合法 UID）" >&2
+      exit 1
+    fi
+    CFG_JSON=""
+    if [[ -n "$LOCAL_CFG" ]]; then
+      CFG_JSON="$(cat "$LOCAL_CFG")"
+    else
+      CFG_JSON="$(read_cfg_raw)"
+      [[ -z "$CFG_JSON" ]] && CFG_JSON="{}"
+    fi
+    # 先在本地生成并严格校验 BOOT_JS（避免配置 JSON 语法错误在清理/推包后才失败）
+    LOCAL_TMP="${TMPDIR:-/tmp}"
+    BOOT_DIR="$(mktemp -d "${LOCAL_TMP%/}/runidbg_agent_boot.XXXXXX")"
+    BOOT_JS="${BOOT_DIR}/boot.js"
+    cleanup_agent_tmp() {
+      rm -rf "$BOOT_DIR"
+    }
+    trap cleanup_agent_tmp EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    python3 -c 'import json,sys
+so_path, pkg, cfg_raw, bridge_path, out_path = sys.argv[1:6]
+if cfg_raw.strip():
+    try:
+        cfg = json.loads(cfg_raw)
+    except Exception as exc:
+        sys.stderr.write("error: Agent 配置 JSON 语法无效: " + str(exc) + "\n")
+        sys.exit(1)
+    if not isinstance(cfg, dict):
+        sys.stderr.write("error: Agent 配置 JSON 顶层必须是对象\n")
+        sys.exit(1)
+else:
+    cfg = {}
+if not str(cfg.get("package_name", "")).strip():
+    cfg["package_name"] = pkg
+with open(bridge_path, "r", encoding="utf-8") as bf:
+    bridge_src = bf.read()
+payload = json.dumps({"soPath": so_path, "config": cfg})
+with open(out_path, "w", encoding="utf-8") as of:
+    of.write("globalThis.__RUNIDBG_AGENT_BOOTSTRAP__ = " + payload + ";\n")
+    of.write(bridge_src)
+' "$REMOTE_AGENT" "$PKG" "$CFG_JSON" "$FRIDA_BRIDGE" "$BOOT_JS"
+
+    NEED_PUSH=1
+    if [[ "$CMD" == "agent" ]]; then
+      do_clean "$PKG"
+      adb_run shell "am force-stop --user ${USER_ID} ${PKG}"
+      clear_stale_shm_after_stop "$PKG"
+      adb_run logcat -c
+    else
+      PID="$(adb_run shell "pidof -s ${PKG} 2>/dev/null || pidof ${PKG} 2>/dev/null || true" | tr -d '\r' | awk '{print $1}')"
+      if [[ -z "$PID" ]]; then
+        echo "error: 目标进程 ${PKG} 当前未运行，请改用 agent 命令拉起或先启动 App" >&2
+        exit 1
+      fi
+      if su_run "grep -q 'librunidbg_agent.so' /proc/${PID}/maps 2>/dev/null && echo YES || true" | grep -q '^YES$'; then
+        NEED_PUSH=0
+        echo "==> [方案 B] 检测到进程 ${PKG} (PID=${PID}) 已加载 librunidbg_agent.so，跳过覆盖直接复用..."
+      fi
+    fi
+    if [[ "$NEED_PUSH" == "1" ]]; then
+      adb_run push "$LOCAL_AGENT" "$TMP_PUSH" >/dev/null
+      if ! su_run "mkdir -p \"$CACHE_DIR\" && mv -f \"$TMP_PUSH\" \"$REMOTE_AGENT\" && chown ${UID_NUM}:${UID_NUM} \"$CACHE_ROOT\" \"$CACHE_DIR\" \"$REMOTE_AGENT\" && chmod 700 \"$CACHE_DIR\" && chmod 755 \"$REMOTE_AGENT\" && (restorecon -R \"$CACHE_DIR\" 2>/dev/null || chcon --reference=\"$APP_ROOT\" \"$CACHE_DIR\" 2>/dev/null || true)"; then
+        su_run "rm -f \"$TMP_PUSH\" 2>/dev/null || true"
+        echo "error: 推送独立 Agent 至 ${REMOTE_AGENT} 失败" >&2
+        exit 1
+      fi
+      if ! su_run "chcon u:object_r:apk_data_file:s0 \"$REMOTE_AGENT\""; then
+        echo "warning: 设置 ${REMOTE_AGENT} 的 SELinux 标签 apk_data_file 失败，dlopen 可能被拒绝" >&2
+      fi
+    fi
+    FRIDA_DEV_ARGS=("-U")
+    if [[ ${#ADB_ARGS[@]} -ge 2 && "${ADB_ARGS[0]}" == "-s" ]]; then
+      FRIDA_DEV_ARGS=("-D" "${ADB_ARGS[1]}")
+    fi
+    if [[ "$CMD" == "agent" ]]; then
+      echo "==> [方案 B] 已推送独立 Agent 至 ${REMOTE_AGENT}，使用 frida -f 拉起 ${PKG}..."
+      frida "${FRIDA_DEV_ARGS[@]}" -f "$PKG" -l "$BOOT_JS" "$@"
+    else
+      echo "==> [方案 B] 已推送独立 Agent 至 ${REMOTE_AGENT}，使用 frida 附加至 ${PKG} (PID=${PID})..."
+      frida "${FRIDA_DEV_ARGS[@]}" -p "$PID" -l "$BOOT_JS" "$@"
+    fi
+    ;;
   status)
     PKG="$(resolve_pkg "${1:-}")"
     OUT_DIR="$(resolve_output_dir)"
-    CACHE_DIR="/data/user/0/${PKG}/cache/runidbg"
+    CACHE_DIR="$(app_data_root "$PKG")/cache/runidbg"
     ROOT_CTRL="$(resolve_control_file)"
-    echo "=== Package: ${PKG} (PID: $(adb_run shell "pidof ${PKG} 2>/dev/null" | tr -d '\r' || echo NOT_RUNNING)) ==="
+    echo "=== Package: ${PKG} (user=${USER_ID}, PID: $(adb_run shell "pidof ${PKG} 2>/dev/null || true" | tr -d '\r' | sed 's/^$/NOT_RUNNING/')) ==="
     echo "=== Root Control (${ROOT_CTRL}): $(su_run "cat \"$ROOT_CTRL\" 2>/dev/null" || echo '<none>') ==="
     echo "=== App Cache Control (${CACHE_DIR}/control): $(su_run "cat \"${CACHE_DIR}/control\" 2>/dev/null" || echo '<none>') ==="
     echo "=== Fallback latest_dir.txt: $(su_run "cat \"${CACHE_DIR}/latest_dir.txt\" 2>/dev/null" || echo '<none>') ==="

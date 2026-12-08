@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 一键交叉编译 Android ARM64 `librunidbg_zygisk.so` 并打包为标准 Magisk / KernelSU / APatch Zygisk 模块 Zip
+# 一键交叉编译 Android ARM64:
+#   - 默认模式: `librunidbg_zygisk.so` 并打包为标准 Magisk / KernelSU / APatch Zygisk 模块 Zip
+#   - `--agent` 模式: 免 Zygisk 独立 `librunidbg_agent.so`（供 Frida Module.load() 注入）
 # 用法:
-#   ./scripts/build-zygisk.sh [OUT_ZIP]
-#   ./scripts/build-zygisk.sh --with-qbdi [OUT_ZIP]
+#   ./scripts/build-zygisk.sh [--with-qbdi] [OUT_ZIP]
+#   ./scripts/build-zygisk.sh --agent [--with-qbdi] [OUT_SO]
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 STAGE_DIR=""
@@ -22,24 +24,28 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 WITH_QBDI="${WITH_QBDI:-0}"
-RAW_OUT_ZIP=""
+AGENT_MODE="${AGENT_MODE:-0}"
+RAW_OUT_PATH=""
 for arg in "$@"; do
   case "$arg" in
     --with-qbdi)
       WITH_QBDI=1
       ;;
+    --agent)
+      AGENT_MODE=1
+      ;;
     -h|--help)
-      echo "Usage: $0 [--with-qbdi] [out.zip]"
+      echo "Usage: $0 [--agent] [--with-qbdi] [out.zip|out.so]"
       exit 0
       ;;
     -*)
       echo "ERROR: unknown option: $arg" >&2
-      echo "Usage: $0 [--with-qbdi] [out.zip]" >&2
+      echo "Usage: $0 [--agent] [--with-qbdi] [out.zip|out.so]" >&2
       exit 1
       ;;
     *)
-      if [ -z "$RAW_OUT_ZIP" ]; then
-        RAW_OUT_ZIP="$arg"
+      if [ -z "$RAW_OUT_PATH" ]; then
+        RAW_OUT_PATH="$arg"
       else
         echo "ERROR: unexpected argument: $arg" >&2
         exit 1
@@ -73,15 +79,27 @@ else
 fi
 
 # 先将输出路径解析为绝对路径，避免 cd "$STAGE_DIR" 后相对路径失效！
-if [ -z "$RAW_OUT_ZIP" ]; then
-  if [ "$WITH_QBDI" = "1" ]; then
-    RAW_OUT_ZIP="$ROOT_DIR/dist/runidbg-zygisk-qbdi-${MODULE_VERSION}.zip"
+if [ -z "$RAW_OUT_PATH" ]; then
+  if [ "$AGENT_MODE" = "1" ]; then
+    if [ "$WITH_QBDI" = "1" ]; then
+      RAW_OUT_PATH="$ROOT_DIR/dist/librunidbg_agent-qbdi-${MODULE_VERSION}.so"
+    else
+      RAW_OUT_PATH="$ROOT_DIR/dist/librunidbg_agent-${MODULE_VERSION}.so"
+    fi
   else
-    RAW_OUT_ZIP="$ROOT_DIR/dist/runidbg-zygisk-${MODULE_VERSION}.zip"
+    if [ "$WITH_QBDI" = "1" ]; then
+      RAW_OUT_PATH="$ROOT_DIR/dist/runidbg-zygisk-qbdi-${MODULE_VERSION}.zip"
+    else
+      RAW_OUT_PATH="$ROOT_DIR/dist/runidbg-zygisk-${MODULE_VERSION}.zip"
+    fi
   fi
 fi
-mkdir -p "$(dirname "$RAW_OUT_ZIP")"
-OUT_ZIP="$(cd "$(dirname "$RAW_OUT_ZIP")" && pwd)/$(basename "$RAW_OUT_ZIP")"
+if [ -d "$RAW_OUT_PATH" ]; then
+  echo "ERROR: output path is an existing directory: $RAW_OUT_PATH" >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$RAW_OUT_PATH")"
+OUT_PATH="$(cd "$(dirname "$RAW_OUT_PATH")" && pwd)/$(basename "$RAW_OUT_PATH")"
 
 cd "$ROOT_DIR"
 
@@ -165,7 +183,10 @@ export CFLAGS_aarch64_linux_android="-fPIC"
 export CXXFLAGS_aarch64_linux_android="-fPIC"
 export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$TOOLCHAIN_SYSROOT -target aarch64-linux-android${API_LEVEL}"
 
-CARGO_EXTRA_ARGS=()
+CARGO_FEATURES=()
+if [ "$AGENT_MODE" = "1" ]; then
+  CARGO_FEATURES+=(agent)
+fi
 if [ "$WITH_QBDI" = "1" ]; then
   QBDI_VERSION="${QBDI_VERSION:-0.12.1}"
   DEFAULT_QBDI_DIR="$ROOT_DIR/target/qbdi/aarch64-linux-android-${QBDI_VERSION}"
@@ -225,7 +246,13 @@ if [ "$WITH_QBDI" = "1" ]; then
     export QBDI_DIR="$DEFAULT_QBDI_DIR"
   fi
   echo "==> Enabling QBDI backend from: $QBDI_DIR"
-  CARGO_EXTRA_ARGS+=(--features qbdi)
+  CARGO_FEATURES+=(qbdi)
+fi
+
+CARGO_EXTRA_ARGS=()
+if [ "${#CARGO_FEATURES[@]}" -gt 0 ]; then
+  FEATURES_CSV="$(IFS=,; echo "${CARGO_FEATURES[*]}")"
+  CARGO_EXTRA_ARGS+=(--features "$FEATURES_CSV")
 fi
 
 cargo build \
@@ -234,7 +261,8 @@ cargo build \
   --release \
   ${CARGO_EXTRA_ARGS[@]+"${CARGO_EXTRA_ARGS[@]}"}
 
-SO_PATH="$ROOT_DIR/target/aarch64-linux-android/release/librunidbg_zygisk.so"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
+SO_PATH="$TARGET_DIR/aarch64-linux-android/release/librunidbg_zygisk.so"
 if [ ! -f "$SO_PATH" ]; then
   echo "ERROR: Expected built library at $SO_PATH" >&2
   exit 1
@@ -242,30 +270,54 @@ fi
 
 STAGE_DIR="$(mktemp -d)"
 
-mkdir -p "$STAGE_DIR/zygisk" "$STAGE_DIR/META-INF/com/google/android"
-cp "$SO_PATH" "$STAGE_DIR/zygisk/arm64-v8a.so"
-"$LLVM_STRIP" --strip-unneeded "$STAGE_DIR/zygisk/arm64-v8a.so"
+if [ "$AGENT_MODE" = "1" ]; then
+  TARGET_SO="$STAGE_DIR/librunidbg_agent.so"
+  cp "$SO_PATH" "$TARGET_SO"
+  "$LLVM_STRIP" --strip-unneeded "$TARGET_SO"
 
-if [[ ! "$MODULE_VERSION_CODE" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: MODULE_VERSION_CODE must be digits only, got: $MODULE_VERSION_CODE" >&2
-  exit 1
-fi
-if [[ "$MODULE_VERSION" == *$'\n'* || "$MODULE_VERSION" == *$'\r'* ]]; then
-  echo "ERROR: MODULE_VERSION must not contain newlines" >&2
-  exit 1
-fi
-SAFE_VER="${MODULE_VERSION//\\/\\\\}"
-SAFE_VER="${SAFE_VER//|/\\|}"
-SAFE_VER="${SAFE_VER//&/\\&}"
-sed \
-  -e "s|^version=.*|version=${SAFE_VER}|" \
-  -e "s|^versionCode=.*|versionCode=${MODULE_VERSION_CODE}|" \
-  "$ROOT_DIR/crates/runidbg-zygisk/module/module.prop" > "$STAGE_DIR/module.prop"
-cp "$ROOT_DIR/crates/runidbg-zygisk/module/customize.sh" "$STAGE_DIR/"
-cp "$ROOT_DIR/crates/runidbg-zygisk/module/config.example.json" "$STAGE_DIR/"
+  echo "==> Verifying exported standalone Agent C ABI symbols (exact .dynsym check):"
+  DEFINED_SYMS="$("$LLVM_NM" -D --defined-only "$TARGET_SO")"
+  echo "$DEFINED_SYMS"
+  for sym in \
+    runidbg_agent_version \
+    runidbg_agent_init \
+    runidbg_agent_init_with_env \
+    runidbg_agent_control \
+    runidbg_agent_hook_addr \
+    runidbg_agent_scan_hooks \
+    runidbg_agent_status_json; do
+    echo "$DEFINED_SYMS" | grep -Eq " T ${sym}$" || { echo "ERROR: missing ${sym}" >&2; exit 1; }
+  done
+  EXTRA_SYMS="$(echo "$DEFINED_SYMS" | awk '{print $3}' | grep -Ev '^runidbg_agent_(version|init|init_with_env|control|hook_addr|scan_hooks|status_json)$' || true)"
+  if [ -n "$EXTRA_SYMS" ]; then
+    echo "ERROR: unexpected exported symbols in agent .dynsym: $EXTRA_SYMS" >&2
+    exit 1
+  fi
+else
+  mkdir -p "$STAGE_DIR/zygisk" "$STAGE_DIR/META-INF/com/google/android"
+  cp "$SO_PATH" "$STAGE_DIR/zygisk/arm64-v8a.so"
+  "$LLVM_STRIP" --strip-unneeded "$STAGE_DIR/zygisk/arm64-v8a.so"
 
-# 标准 Magisk module_installer.sh 兼容壳（Magisk App / KernelSU / APatch / TWRP 通用）
-cat > "$STAGE_DIR/META-INF/com/google/android/update-binary" << 'EOF'
+  if [[ ! "$MODULE_VERSION_CODE" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: MODULE_VERSION_CODE must be digits only, got: $MODULE_VERSION_CODE" >&2
+    exit 1
+  fi
+  if [[ "$MODULE_VERSION" == *$'\n'* || "$MODULE_VERSION" == *$'\r'* ]]; then
+    echo "ERROR: MODULE_VERSION must not contain newlines" >&2
+    exit 1
+  fi
+  SAFE_VER="${MODULE_VERSION//\\/\\\\}"
+  SAFE_VER="${SAFE_VER//|/\\|}"
+  SAFE_VER="${SAFE_VER//&/\\&}"
+  sed \
+    -e "s|^version=.*|version=${SAFE_VER}|" \
+    -e "s|^versionCode=.*|versionCode=${MODULE_VERSION_CODE}|" \
+    "$ROOT_DIR/crates/runidbg-zygisk/module/module.prop" > "$STAGE_DIR/module.prop"
+  cp "$ROOT_DIR/crates/runidbg-zygisk/module/customize.sh" "$STAGE_DIR/"
+  cp "$ROOT_DIR/crates/runidbg-zygisk/module/config.example.json" "$STAGE_DIR/"
+
+  # 标准 Magisk module_installer.sh 兼容壳（Magisk App / KernelSU / APatch / TWRP 通用）
+  cat > "$STAGE_DIR/META-INF/com/google/android/update-binary" << 'EOF'
 #!/sbin/sh
 umask 022
 ui_print() { echo "$1"; }
@@ -284,20 +336,21 @@ mount /data 2>/dev/null || true
 install_module
 exit 0
 EOF
-chmod +x "$STAGE_DIR/META-INF/com/google/android/update-binary"
-echo "#MAGISK" > "$STAGE_DIR/META-INF/com/google/android/updater-script"
+  chmod +x "$STAGE_DIR/META-INF/com/google/android/update-binary"
+  echo "#MAGISK" > "$STAGE_DIR/META-INF/com/google/android/updater-script"
 
-TARGET_SO="$STAGE_DIR/zygisk/arm64-v8a.so"
+  TARGET_SO="$STAGE_DIR/zygisk/arm64-v8a.so"
 
-echo "==> Verifying exported Zygisk API v4 symbols (exact .dynsym check):"
-DEFINED_SYMS="$("$LLVM_NM" -D --defined-only "$TARGET_SO")"
-echo "$DEFINED_SYMS"
-echo "$DEFINED_SYMS" | grep -Eq ' T zygisk_module_entry$' || { echo "ERROR: missing zygisk_module_entry" >&2; exit 1; }
-echo "$DEFINED_SYMS" | grep -Eq ' T zygisk_companion_entry$' || { echo "ERROR: missing zygisk_companion_entry" >&2; exit 1; }
-EXTRA_SYMS="$(echo "$DEFINED_SYMS" | awk '{print $3}' | grep -Ev '^(zygisk_module_entry|zygisk_companion_entry)$' || true)"
-if [ -n "$EXTRA_SYMS" ]; then
-  echo "ERROR: unexpected exported symbols in .dynsym: $EXTRA_SYMS" >&2
-  exit 1
+  echo "==> Verifying exported Zygisk API v4 symbols (exact .dynsym check):"
+  DEFINED_SYMS="$("$LLVM_NM" -D --defined-only "$TARGET_SO")"
+  echo "$DEFINED_SYMS"
+  echo "$DEFINED_SYMS" | grep -Eq ' T zygisk_module_entry$' || { echo "ERROR: missing zygisk_module_entry" >&2; exit 1; }
+  echo "$DEFINED_SYMS" | grep -Eq ' T zygisk_companion_entry$' || { echo "ERROR: missing zygisk_companion_entry" >&2; exit 1; }
+  EXTRA_SYMS="$(echo "$DEFINED_SYMS" | awk '{print $3}' | grep -Ev '^(zygisk_module_entry|zygisk_companion_entry)$' || true)"
+  if [ -n "$EXTRA_SYMS" ]; then
+    echo "ERROR: unexpected exported symbols in .dynsym: $EXTRA_SYMS" >&2
+    exit 1
+  fi
 fi
 
 echo "==> Verifying DT_NEEDED dependencies (strict allowlist):"
@@ -324,7 +377,12 @@ while IFS= read -r line; do
   fi
 done <<< "$LOAD_LINES"
 
-rm -f "$OUT_ZIP"
-(cd "$STAGE_DIR" && zip -qr "$OUT_ZIP" .)
-
-echo "==> Packaged Zygisk module: $OUT_ZIP ($(du -h "$OUT_ZIP" | awk '{print $1}'))"
+if [ "$AGENT_MODE" = "1" ]; then
+  cp -f "$TARGET_SO" "$OUT_PATH"
+  chmod 755 "$OUT_PATH"
+  echo "==> Built standalone Agent library: $OUT_PATH ($(du -h "$OUT_PATH" | awk '{print $1}'))"
+else
+  rm -f "$OUT_PATH"
+  (cd "$STAGE_DIR" && zip -qr "$OUT_PATH" .)
+  echo "==> Packaged Zygisk module: $OUT_PATH ($(du -h "$OUT_PATH" | awk '{print $1}'))"
+fi

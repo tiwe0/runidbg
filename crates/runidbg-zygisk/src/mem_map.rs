@@ -472,6 +472,24 @@ impl MemoryRouter {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
+    /// 为已注册模拟模块追加一段可执行代码区间（用于运行时解密/动态 `mprotect(RX)` 的代码段）
+    pub fn add_emulated_rx_range(&mut self, base: u64, start: u64, end: u64) -> bool {
+        let base = untag_tbi(base);
+        let start = untag_tbi(start);
+        let end = untag_tbi(end);
+        if start >= end {
+            return false;
+        }
+        if let Some(m) = self.emulated_modules.iter_mut().find(|m| m.base == base) {
+            if !m.rx_ranges.is_empty() && !m.rx_ranges.contains(&(start, end)) {
+                m.rx_ranges.push((start, end));
+                self.epoch = self.epoch.wrapping_add(1);
+            }
+            return true;
+        }
+        false
+    }
+
     /// 清空全部注册模块（供测试隔离使用）
     pub fn clear_emulated_modules(&mut self) {
         self.emulated_modules.clear();

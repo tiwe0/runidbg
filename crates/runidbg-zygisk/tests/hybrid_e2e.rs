@@ -2672,3 +2672,296 @@ fn test_hybrid_probe_mode_str_mem_filter_and_hot_control() {
     rt.uninstall_hook(h).unwrap();
     rt.reset_for_tests().unwrap();
 }
+
+/// 方案 A 端到端测试：验证 4KB `ctrl.shm` Seqlock 0ms 零延迟控制页（绕过 200ms 轮询节流），
+/// 且陈旧未修改的 `control` 文件绝不回滚较新的 `ctrl.shm` 指令，而后续新写入的 `control` 文件仍可生效。
+#[test]
+fn test_control_shm_zero_latency_and_stale_file_non_clobbering() {
+    use runidbg_zygisk::config::TraceBackend;
+    use runidbg_zygisk::hybrid::ControlShm;
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "runidbg_shm_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let ctrl_path = tmp_dir.join("control");
+    let shm_path = tmp_dir.join("ctrl.shm");
+
+    // 预置一个陈旧的 control 文件（stop）
+    std::fs::write(&ctrl_path, "stop\n").unwrap();
+
+    let page = JitCodePage::from_asm(
+        r#"
+            add x0, x0, #11
+            nop
+            nop
+            nop
+            ret
+        "#,
+    );
+
+    let events: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_c = Arc::clone(&events);
+    rt.set_config(HybridConfig {
+        backend: TraceBackend::Unicorn,
+        trace_level: TraceLevel::Fast,
+        max_insns: 1000,
+        max_hits: 1,
+        start_paused: true,
+        ..Default::default()
+    });
+    rt.set_control_file(Some(ctrl_path.clone()));
+    rt.attach_control_shm(&shm_path)
+        .expect("attach ctrl.shm");
+    rt.poll_recording_switch_now();
+    assert!(!rt.is_recording(), "初始应处于暂停状态");
+
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        ev_c.lock().unwrap().push(ev.hit_index);
+    })));
+    rt.register_emulated_module(
+        "libshm_test.so",
+        page.base_va(),
+        page.end_va(),
+        vec![(page.base_va(), page.end_va())],
+    );
+    let h = rt
+        .install_hook(
+            "libshm_test.so+0x0",
+            page.base_va(),
+            page.base_va(),
+            Some(1),
+            page.is_jit,
+        )
+        .expect("install hook");
+
+    type AddFn = extern "C" fn(u64) -> u64;
+    let f: AddFn = unsafe { std::mem::transmute(page.base_va() as usize) };
+
+    // 模拟 Frida JS 在同进程内独立打开同一份 ctrl.shm 共享页
+    let writer_shm = ControlShm::open_or_create(&shm_path).expect("open writer ctrl.shm");
+
+    // 1) 暂停态调用：零录制
+    assert_eq!(f(10), 21);
+    assert_eq!(events.lock().unwrap().len(), 0);
+
+    // 2) 通过 ctrl.shm 0ms 写入 start（不等待 200ms 轮询间隔！），随后即使显式 poll_recording_switch_now
+    //    陈旧未变更的 control="stop" 也绝不能覆盖较新的 shm start！
+    writer_shm.write_command("start");
+    rt.poll_recording_switch_now();
+    assert!(
+        rt.is_recording(),
+        "未变更的陈旧 control 文件不得覆盖较新的 ctrl.shm start"
+    );
+    assert_eq!(f(20), 31);
+    assert_eq!(events.lock().unwrap().len(), 1);
+
+    // 3) 命中配额 max_hits=1 已用完，立即通过 ctrl.shm 写 stop -> 再写 reset（0ms 紧连调用）
+    writer_shm.write_command("stop");
+    assert_eq!(f(30), 41);
+    assert_eq!(events.lock().unwrap().len(), 1, "shm stop 应 0ms 生效");
+
+    writer_shm.write_command("reset");
+    assert_eq!(f(40), 51);
+    assert_eq!(
+        events.lock().unwrap().len(),
+        2,
+        "shm reset 应 0ms 清零配额并立即录制第二次"
+    );
+
+    // 4) 通过 ctrl.shm 切换 probe 模式并验证 0ms 生效
+    writer_shm.write_command("probe *\nreset");
+    assert_eq!(f(50), 61);
+    assert_eq!(rt.hook_probe_hits(h), 1, "shm probe * 应 0ms 切入探针模式");
+    assert_eq!(events.lock().unwrap().len(), 2);
+
+    // 5) 删除陈旧的 control 文件：因当前最近控制源为 ctrl.shm，删除旧 control 文件绝不得破坏活跃 Frida 状态！
+    writer_shm.write_command("start");
+    rt.poll_recording_switch_now();
+    assert!(rt.is_recording());
+    std::fs::remove_file(&ctrl_path).unwrap();
+    rt.poll_recording_switch_now();
+    assert!(
+        rt.is_recording(),
+        "删除陈旧 control 文件不得覆盖较新的 ctrl.shm start 状态"
+    );
+
+    // 6) 重新写入全新内容的 control 文件：文件更新后仍可覆盖生效
+    std::fs::write(&ctrl_path, "stop\n# updated\n").unwrap();
+    rt.poll_recording_switch_now();
+    assert!(!rt.is_recording(), "更新后的 control 文件应生效");
+
+    drop(writer_shm);
+    rt.uninstall_hook(h).unwrap();
+    rt.reset_for_tests().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// 方案 B 端到端测试：验证免 Zygisk 独立 Agent 初始化、自动注册 `MemoryRouter` 动态地址挂钩、
+/// 0ms `control` 开关、真实 `.rtrace` 落盘可读以及状态 JSON 汇报（启用 `--features agent` 时覆盖全部 7 个 C ABI 导出）。
+#[test]
+fn test_standalone_agent_lifecycle_hook_addr_and_rtrace() {
+    use runidbg_arm64_emu_tracer::tracer::TraceReader;
+    use runidbg_zygisk::android::agent::reset_agent_state_for_tests;
+    #[cfg(not(feature = "agent"))]
+    use runidbg_zygisk::android::agent::{
+        agent_control, agent_hook_addr, agent_init, agent_status_json,
+    };
+
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+    reset_agent_state_for_tests();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "runidbg_agent_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let cfg_json = format!(
+        r#"{{"package_name":"com.demo.agent","output_dir":"{}","start_paused":true,"trace_level":"fast","max_insns":2000,"max_hits":4}}"#,
+        tmp_dir.display()
+    );
+
+    let page = JitCodePage::from_asm(
+        r#"
+            mov x9, #0x5a
+            eor x0, x0, x9
+            add x0, x0, x1
+            nop
+            ret
+        "#,
+    );
+    type MixFn = extern "C" fn(u64, u64) -> u64;
+    let f: MixFn = unsafe { std::mem::transmute(page.base_va() as usize) };
+
+    #[cfg(feature = "agent")]
+    {
+        use runidbg_zygisk::android::agent::{
+            runidbg_agent_control, runidbg_agent_hook_addr, runidbg_agent_init,
+            runidbg_agent_init_with_env, runidbg_agent_scan_hooks, runidbg_agent_status_json,
+            runidbg_agent_version,
+        };
+        use std::ffi::{CStr, CString};
+
+        let ver = unsafe { CStr::from_ptr(runidbg_agent_version()) }
+            .to_str()
+            .unwrap();
+        assert!(!ver.is_empty());
+
+        // 校验非法 JSON 与非法非空 JNIEnv* 均安全返回 -EINVAL
+        let bad_json = CString::new("{invalid").unwrap();
+        assert_eq!(unsafe { runidbg_agent_init(bad_json.as_ptr()) }, -libc::EINVAL);
+        let c_cfg = CString::new(cfg_json.clone()).unwrap();
+        assert_eq!(
+            unsafe { runidbg_agent_init_with_env(c_cfg.as_ptr(), 0x123 as *mut c_void) },
+            -libc::EINVAL
+        );
+        assert_eq!(
+            unsafe { runidbg_agent_init_with_env(c_cfg.as_ptr(), std::ptr::null_mut()) },
+            0
+        );
+        assert_eq!(unsafe { runidbg_agent_init(c_cfg.as_ptr()) }, 0);
+        assert!(runidbg_agent_scan_hooks() >= 0);
+
+        // 边界错误路径：空/非法控制指令、非法地址、极小缓冲均须安全返回负错误码
+        assert_eq!(unsafe { runidbg_agent_control(std::ptr::null()) }, -libc::EINVAL);
+        let bad_cmd = CString::new("not_a_real_directive").unwrap();
+        assert_eq!(unsafe { runidbg_agent_control(bad_cmd.as_ptr()) }, -libc::EINVAL);
+        let c_name = CString::new("agent_mix").unwrap();
+        assert_eq!(unsafe { runidbg_agent_hook_addr(c_name.as_ptr(), 0x100, 0) }, -libc::EINVAL);
+        assert_eq!(
+            unsafe { runidbg_agent_hook_addr(c_name.as_ptr(), page.base_va() + 1, 0) },
+            -libc::EINVAL
+        );
+
+        // 不手动注册 MemoryRouter：验证 runidbg_agent_hook_addr 自动补齐可执行区白名单
+        assert_eq!(
+            unsafe { runidbg_agent_hook_addr(c_name.as_ptr(), page.base_va(), 0) },
+            0
+        );
+        // 重复挂钩同一地址必须返回 -EEXIST
+        assert_eq!(
+            unsafe { runidbg_agent_hook_addr(c_name.as_ptr(), page.base_va(), 0) },
+            -libc::EEXIST
+        );
+
+        // 暂停态调用：正确返回但零 .rtrace 落盘
+        assert_eq!(f(0x10, 5), (0x10 ^ 0x5a) + 5);
+        assert_eq!(rt.emitted_trace_count(), 0);
+
+        // 开启录制 -> 调用 -> 暂停 -> 再次调用
+        let c_start = CString::new("start").unwrap();
+        let c_stop = CString::new("stop").unwrap();
+        assert_eq!(unsafe { runidbg_agent_control(c_start.as_ptr()) }, 0);
+        assert_eq!(f(0x20, 7), (0x20 ^ 0x5a) + 7);
+        assert_eq!(unsafe { runidbg_agent_control(c_stop.as_ptr()) }, 0);
+        assert_eq!(f(0x30, 9), (0x30 ^ 0x5a) + 9);
+
+        // 状态 JSON 查询（含 NULL/0 探长与 ENOSPC 保护）
+        let need_len = unsafe { runidbg_agent_status_json(std::ptr::null_mut(), 0) };
+        assert!(need_len > 20);
+        let mut tiny = [0i8; 8];
+        assert_eq!(
+            unsafe { runidbg_agent_status_json(tiny.as_mut_ptr(), tiny.len()) },
+            -(libc::ENOSPC as isize)
+        );
+        let mut buf = vec![0i8; (need_len as usize) + 64];
+        let written = unsafe { runidbg_agent_status_json(buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(written, need_len);
+        let status_str = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        assert!(status_str.contains("\"initialized\":true"));
+        assert!(status_str.contains("\"recording\":false"));
+        assert!(status_str.contains("\"armed_hooks\":1"));
+        assert!(status_str.contains("\"trace_count\":1"));
+    }
+
+    #[cfg(not(feature = "agent"))]
+    {
+        agent_init(Some(&cfg_json), std::ptr::null_mut()).expect("agent_init");
+        agent_hook_addr("agent_mix", page.base_va(), false).expect("agent_hook_addr");
+        assert_eq!(f(0x10, 5), (0x10 ^ 0x5a) + 5);
+        assert_eq!(rt.emitted_trace_count(), 0);
+
+        agent_control("start").unwrap();
+        assert_eq!(f(0x20, 7), (0x20 ^ 0x5a) + 7);
+        agent_control("stop").unwrap();
+        assert_eq!(f(0x30, 9), (0x30 ^ 0x5a) + 9);
+
+        let status_str = agent_status_json();
+        assert!(status_str.contains("\"initialized\":true"));
+        assert!(status_str.contains("\"armed_hooks\":1"));
+        assert!(status_str.contains("\"trace_count\":1"));
+    }
+
+    // 验证 latest_dir.txt、ctrl.shm 及真实 .rtrace 落盘且可被离线 TraceReader 解析
+    assert!(tmp_dir.join("latest_dir.txt").is_file());
+    assert!(tmp_dir.join("ctrl.shm").is_file());
+    let rtraces: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rtrace"))
+        .collect();
+    assert_eq!(rtraces.len(), 1, "应恰好落盘 1 份 .rtrace: {rtraces:?}");
+    let reader = TraceReader::open(&rtraces[0], None).expect("parse agent .rtrace");
+    assert!(reader.len() >= 3, "应包含目标函数的完整指令记录");
+
+    rt.reset_for_tests().unwrap();
+    reset_agent_state_for_tests();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -2,6 +2,23 @@
 
 All notable changes to `runidbg` and `runidbg-zygisk` are documented in this file.
 
+## [v0.6.2] - 2026-12-08
+
+### On-Device Frida Integration — Dual Mode (Scheme A & Scheme B, Closes #4)
+- **Scheme A: Zygisk + Frida Zero-Export 0ms Control Page (`ctrl.shm`)**:
+  - Added an all-atomic 4 KiB `MAP_SHARED` Seqlock control page (`ControlShm`, `<app_cache>/runidbg/ctrl.shm`) with `owner_pid` cross-restart stale cleanup, serialized slow-path directive application, and stale `control` file non-clobbering (`last_control_source` + `st_ino`/`st_ctime` stamp mix).
+  - Keeps `librunidbg_zygisk.so` `.dynsym` strictly at 2 Zygisk API v4 exports (`zygisk_module_entry`, `zygisk_companion_entry`) with zero stealth regression while allowing Frida JS (`runidbg.withTrace()`) to toggle `start`/`stop`/`reset`/`probe`/`trace` in <1 ms (bypassing the 200 ms file poll throttle).
+- **Scheme B: Standalone No-Zygisk `librunidbg_agent.so` (`--features agent`)**:
+  - Added optional `agent` feature in `crates/runidbg-zygisk` + `agent.map` linker script exporting strictly 7 `runidbg_agent_*` C ABI functions (`version`, `init`, `init_with_env`, `control`, `hook_addr`, `scan_hooks`, `status_json`), all `catch_unwind`-guarded, supporting multi-user Android sandboxes (`/data/user/<uid/100000>/<pkg>/cache/runidbg`), `libdl.so` GOT `dlopen` hooks, `JNIEnv->RegisterNatives` vtable hook, and runtime `runidbg_agent_hook_addr()` with automatic `MemoryRouter` RX-range registration.
+  - Added `./scripts/build-zygisk.sh --agent [--with-qbdi]` (and Release workflow artifacts `librunidbg_agent-*.so` + `librunidbg_agent-qbdi-*.so`) with exact 7-symbol `.dynsym`, `DT_NEEDED` allowlist, and 16 KB `PT_LOAD` alignment checks.
+- **Unified Frida 16 & 17 Bridge & On-Device Helper (`scripts/frida-runidbg.js`, `scripts/zygisk-trace.sh`)**:
+  - Added `scripts/frida-runidbg.js` using direct `libdl.so` `dlopen`/`dlsym` (working around Frida 17 `Module.load()` `/data/user/0` vs `/data/data` path mismatch on Android 15), re-attach module reuse, ARM64 Seqlock memory barriers, auto-`JNIEnv*` discovery via `Java.performNow`, async/Promise `withTrace`, and standard `rpc.exports`.
+  - Added `frida`, `frida-attach`, `agent`, `agent-attach`, and `-u <user_id>` to `scripts/zygisk-trace.sh`, and switched `pull` to `cp + adb pull` with FD 3 isolation to eliminate Magisk/APatch/KernelSU `su` PTY `\r\n` binary corruption.
+  - Verified end-to-end on real Android 15 hardware (`arm64-v8a`, PAC+TBI, Frida 17.15.3) including live `dlopen` + `JNI_OnLoad` + `RegisterNatives` dynamic JNI capture on 8.3 MB commercial `libtiny.so`.
+
+### Dumped / Obfuscated ELF64 Auto-Repair (`src/loader/elf.rs`, PR #3)
+- Added automatic in-memory ELF64 repair for dumped/rebuilt `.so` images with zeroed/corrupt `PT_LOAD` `p_offset`/`p_filesz`, missing/unusable `DT_SYMTAB`/`DT_STRTAB`/`DT_HASH`, or corrupt section tables, preserving original guest `e_ehdr` bytes while allowing `goblin` and `runidbg-cli --elf` / `SymbolResolver` to load dumped binaries cleanly.
+
 ## [v0.6.1] - 2026-12-04
 
 ### Offline Emulation & Dynamic Linker (`src/loader/*`, `src/os/*`, `src/tape.rs`)

@@ -26,13 +26,29 @@ fn main() {
             .expect("write stub libpthread.a");
         println!("cargo:rustc-link-search=native={}", stub_dir.display());
 
-        // 2. 版本脚本：仅公开两个 Zygisk API v4 标准入口符号，隐藏其余内部符号
-        let version_script = stub_dir.join("zygisk.map");
-        std::fs::write(
-            &version_script,
-            "{\n  global:\n    zygisk_module_entry;\n    zygisk_companion_entry;\n  local:\n    *;\n};\n",
-        )
-        .expect("write zygisk.map");
+        // 2. 版本脚本：
+        //    - 默认 Zygisk 构建：仅公开两个 Zygisk API v4 标准入口符号，隐藏其余内部符号；
+        //    - `--features agent` 独立 Agent 构建：仅公开 7 个 `runidbg_agent_*` C ABI 符号，供 Frida Module.load() 调用。
+        #[cfg(feature = "agent")]
+        let version_script = {
+            let path = stub_dir.join("agent.map");
+            std::fs::write(
+                &path,
+                "{\n  global:\n    runidbg_agent_version;\n    runidbg_agent_init;\n    runidbg_agent_init_with_env;\n    runidbg_agent_control;\n    runidbg_agent_hook_addr;\n    runidbg_agent_scan_hooks;\n    runidbg_agent_status_json;\n  local:\n    *;\n};\n",
+            )
+            .expect("write agent.map");
+            path
+        };
+        #[cfg(not(feature = "agent"))]
+        let version_script = {
+            let path = stub_dir.join("zygisk.map");
+            std::fs::write(
+                &path,
+                "{\n  global:\n    zygisk_module_entry;\n    zygisk_companion_entry;\n  local:\n    *;\n};\n",
+            )
+            .expect("write zygisk.map");
+            path
+        };
         println!(
             "cargo:rustc-cdylib-link-arg=-Wl,--version-script={}",
             version_script.display()

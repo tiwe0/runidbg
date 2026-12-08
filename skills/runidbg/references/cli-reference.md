@@ -1,4 +1,4 @@
-# runidbg v0.6.1 Offline CLI & MCP Reference
+# runidbg v0.6.2 Offline CLI & MCP Reference
 
 All offline subcommands read both raw `<trace.idx|.trace>` (+ sibling `.ext` / `.modules`) and single-file compressed `.rtrace` archives transparently. Most analysis subcommands support `--json` for scriptable / AI-agent pipelines.
 

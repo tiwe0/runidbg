@@ -154,19 +154,25 @@ jobs:
         with:
           key: runidbg-zygisk-arm64
 
-      - name: Build & package Zygisk module Zip (standard + QBDI dual-backend)
+      - name: Build & package Zygisk module Zip & standalone Agent .so (standard + QBDI)
         shell: bash
         run: |
           set -euo pipefail
-          RAW_VER="${GITHUB_REF_NAME:-v0.5.2}"
+          RAW_VER="${GITHUB_REF_NAME:-v0.6.2}"
           VERSION="${RAW_VER//\//-}"
           OUT_ZIP="dist/runidbg-zygisk-${VERSION}.zip"
           OUT_QBDI_ZIP="dist/runidbg-zygisk-qbdi-${VERSION}.zip"
+          OUT_AGENT_SO="dist/librunidbg_agent-${VERSION}.so"
+          OUT_AGENT_QBDI_SO="dist/librunidbg_agent-qbdi-${VERSION}.so"
           chmod +x scripts/build-zygisk.sh
           MODULE_VERSION="${VERSION}" ./scripts/build-zygisk.sh "${OUT_ZIP}"
           MODULE_VERSION="${VERSION}" ./scripts/build-zygisk.sh --with-qbdi "${OUT_QBDI_ZIP}"
+          MODULE_VERSION="${VERSION}" ./scripts/build-zygisk.sh --agent "${OUT_AGENT_SO}"
+          MODULE_VERSION="${VERSION}" ./scripts/build-zygisk.sh --agent --with-qbdi "${OUT_AGENT_QBDI_SO}"
           (cd dist && sha256sum "runidbg-zygisk-${VERSION}.zip" > "runidbg-zygisk-${VERSION}.zip.sha256")
           (cd dist && sha256sum "runidbg-zygisk-qbdi-${VERSION}.zip" > "runidbg-zygisk-qbdi-${VERSION}.zip.sha256")
+          (cd dist && sha256sum "librunidbg_agent-${VERSION}.so" > "librunidbg_agent-${VERSION}.so.sha256")
+          (cd dist && sha256sum "librunidbg_agent-qbdi-${VERSION}.so" > "librunidbg_agent-qbdi-${VERSION}.so.sha256")
 
       - name: Upload Zygisk module artifact
         uses: actions/upload-artifact@v4
@@ -203,4 +209,5 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip
+            artifacts/*.so
             artifacts/SHA256SUMS.txt

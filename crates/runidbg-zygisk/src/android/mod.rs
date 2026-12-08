@@ -1,5 +1,6 @@
 //! Android 平台适配层（`SVC #0` 透传 + Stealth 隐身过滤 + Linker/ELF 依赖自动发现 + JNI 拦截 + Zygisk v4）
 
+pub mod agent;
 pub mod linker;
 pub mod svc;
 pub mod zygisk;

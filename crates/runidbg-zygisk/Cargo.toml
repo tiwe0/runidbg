@@ -1,6 +1,6 @@
 [package]
 name = "runidbg-zygisk"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 authors = ["Ivory"]
 license = "MIT"
@@ -14,6 +14,9 @@ crate-type = ["cdylib", "rlib"]
 default = []
 # 可选启用 QBDI AArch64 LLVM MCJIT 作为第二真机 Trace 后端（需提供预编译 QBDI_DIR）
 qbdi = ["dep:cc"]
+# 可选编译免 Zygisk 独立 Agent（librunidbg_agent.so），供 Frida Module.load() 注入使用；
+# 默认不开启，确保 librunidbg_zygisk.so 严格只导出 2 个 Zygisk API v4 符号（零隐身回归）。
+agent = []
 
 [dependencies]
 # 仅引入主库 --no-default-features 极简核心（good64 + BinaryTracer + .rtrace，零 QuickJS/axum/dynarmic）

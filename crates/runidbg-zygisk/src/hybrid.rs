@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use runidbg_arm64_emu_tracer::tracer::{
@@ -173,6 +173,223 @@ pub type ControlPoller = Arc<dyn Fn() -> ControlPollState + Send + Sync>;
 const CONTROL_POLL_INTERVAL_MS: u64 = 200;
 /// 控制文件单次读取最大字节数（支持 `start`/`stop`/`reset` 及按 Hook 热切换 `probe`/`trace`/`enable`/`disable` 指令）
 const MAX_CONTROL_FILE_BYTES: usize = 256;
+
+/// 零导出共享内存控制页协议常量（供 Frida / 同进程脚本 0ms 原子热切换，无需向 `.dynsym` 导出任何额外符号）
+pub const CONTROL_SHM_MAGIC: [u8; 4] = *b"RSHM";
+pub const CONTROL_SHM_VERSION: u32 = 1;
+pub const CONTROL_SHM_PAGE_SIZE: usize = 4096;
+pub const CONTROL_SHM_MAX_CMD_LEN: usize = 236;
+const CONTROL_SHM_MAGIC_U32: u32 = u32::from_le_bytes(CONTROL_SHM_MAGIC);
+
+const CTRL_SRC_NONE: u8 = 0;
+const CTRL_SRC_FILE: u8 = 1;
+const CTRL_SRC_SHM: u8 = 2;
+const CTRL_SRC_DIRECT: u8 = 3;
+
+/// 共享内存控制页页首布局（Seqlock 全原子无锁协议，杜绝 Rust aliasing UB 与数据竞争）：
+/// - `magic` (`+0x00`): `b"RSHM"` (`0x4D48_5352` LE)
+/// - `version` (`+0x04`): `1`
+/// - `seq` (`+0x08`): 偶数 = 已提交快照，奇数 = 写端正在更新；读端校验 `seq1 == seq2 && (seq1 & 1) == 0`
+/// - `len` (`+0x10`): 有效指令字节数 (`0..=236`)
+/// - `cmd` (`+0x14`): UTF-8 控制指令文本（236B，至 `+0x100`，与 `scripts/frida-runidbg.js` 精确对齐）
+/// - `owner_pid` (`+0x100`): 当前进程 PID（用于跨 App 重启自动识别并清理上次进程遗留的陈旧 `ctrl.shm`）
+#[repr(C)]
+struct ControlShmHeader {
+    magic: AtomicU32,
+    version: AtomicU32,
+    seq: AtomicU64,
+    len: AtomicU32,
+    cmd: [AtomicU8; CONTROL_SHM_MAX_CMD_LEN],
+    owner_pid: AtomicU32,
+}
+
+const _: () = assert!(std::mem::offset_of!(ControlShmHeader, seq) == 8);
+const _: () = assert!(std::mem::offset_of!(ControlShmHeader, len) == 16);
+const _: () = assert!(std::mem::offset_of!(ControlShmHeader, cmd) == 20);
+const _: () = assert!(std::mem::offset_of!(ControlShmHeader, owner_pid) == 256);
+
+/// 进程内 4KB `MAP_SHARED` 控制页（由 `<app_cache>/runidbg/ctrl.shm` 支撑，Drop 时自动 `munmap`）
+pub struct ControlShm {
+    ptr: *mut ControlShmHeader,
+    path: PathBuf,
+    write_lock: Mutex<()>,
+}
+
+// SAFETY: `ptr` 指向本进程内 `MAP_SHARED` 文件页且全部字段均为 `Atomic*`，写操作受 `write_lock` 串行化
+unsafe impl Send for ControlShm {}
+unsafe impl Sync for ControlShm {}
+
+impl Drop for ControlShm {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` 由 `libc::mmap(..., CONTROL_SHM_PAGE_SIZE, ...)` 返回
+            unsafe {
+                libc::munmap(self.ptr as *mut c_void, CONTROL_SHM_PAGE_SIZE);
+            }
+        }
+    }
+}
+
+impl ControlShm {
+    /// 打开或创建 `<path>`（`O_NOFOLLOW | O_CREAT | O_RDWR`，权限 `0600`），并映射 4KB `MAP_SHARED` 控制页
+    pub fn open_or_create(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "ctrl.shm 路径含 NUL")
+        })?;
+        // SAFETY: `c_path` 合法 NUL 结尾，`O_NOFOLLOW` 拒绝符号链接
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` 为刚打开的有效文件描述符
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            unsafe { libc::close(fd) };
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "ctrl.shm 目标不是普通文件",
+            ));
+        }
+        if (st.st_size as usize) < CONTROL_SHM_PAGE_SIZE {
+            // SAFETY: 扩展常规文件到完整 4KB 页
+            if unsafe { libc::ftruncate(fd, CONTROL_SHM_PAGE_SIZE as libc::off_t) } != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::close(fd) };
+                return Err(err);
+            }
+        }
+        // SAFETY: 映射 4KB 共享读写页
+        let mapped = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                CONTROL_SHM_PAGE_SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        unsafe { libc::close(fd) };
+        if mapped == libc::MAP_FAILED || mapped.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ptr = mapped as *mut ControlShmHeader;
+        let my_pid = std::process::id();
+        // 若首次初始化、版本不符或来自已退出的旧进程（owner_pid != 0 && owner_pid != my_pid），
+        // 按安全顺序清零 seq/len 并最后发布 magic（避免跨 App 重启遗留的 `stop`/`disable` 静默破坏新会话）；
+        // 若同进程 Frida 在 spawn 早期已预置合法头（owner_pid == 0 或 == my_pid），保留其 seq 立即消费！
+        // SAFETY: `ptr` 指向已映射的 4KB 有效读写页，且全部字段均为原子类型（零 aliasing UB）
+        let hdr = unsafe { &*ptr };
+        let cur_magic = hdr.magic.load(Ordering::Acquire);
+        let cur_ver = hdr.version.load(Ordering::Acquire);
+        let cur_owner = hdr.owner_pid.load(Ordering::Acquire);
+        let needs_reset = cur_magic != CONTROL_SHM_MAGIC_U32
+            || cur_ver != CONTROL_SHM_VERSION
+            || (cur_owner != 0 && cur_owner != my_pid);
+        if needs_reset {
+            hdr.len.store(0, Ordering::Relaxed);
+            hdr.seq.store(0, Ordering::Relaxed);
+            hdr.owner_pid.store(my_pid, Ordering::Relaxed);
+            hdr.version.store(CONTROL_SHM_VERSION, Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Release);
+            hdr.magic.store(CONTROL_SHM_MAGIC_U32, Ordering::Release);
+        } else if cur_owner == 0 {
+            hdr.owner_pid.store(my_pid, Ordering::Release);
+        }
+        Ok(Self {
+            ptr,
+            path: path.to_path_buf(),
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 读取当前已提交的最新偶数序列号（未写入或正在写入时返回最近已提交偶数）
+    #[inline]
+    pub fn current_committed_seq(&self) -> u64 {
+        // SAFETY: `self.ptr` 在 `self` 存活期间有效且全部字段均为原子类型
+        let hdr = unsafe { &*self.ptr };
+        let seq = hdr.seq.load(Ordering::Acquire);
+        if (seq & 1) == 0 {
+            seq
+        } else {
+            seq.saturating_sub(1)
+        }
+    }
+
+    /// 原子快路径读取最新已提交的 `(seq, command)`（无变更时仅 1 次 `AtomicU64::load`、零 syscall；
+    /// 若恰逢并发写端提交中，自旋重试最多 8 次避免单次调用漏消费指令）
+    #[inline]
+    pub fn try_read_if_newer(&self, last_seq: u64) -> Option<(u64, String)> {
+        // SAFETY: `self.ptr` 在 `self` 存活期间始终指向有效 4KB 映射页且全原子布局
+        let hdr = unsafe { &*self.ptr };
+        for _ in 0..8 {
+            let seq1 = hdr.seq.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if seq1 == 0 || seq1 <= last_seq {
+                return None;
+            }
+            let raw_len = hdr.len.load(Ordering::Relaxed) as usize;
+            let len = raw_len.min(CONTROL_SHM_MAX_CMD_LEN);
+            let mut buf = [0u8; CONTROL_SHM_MAX_CMD_LEN];
+            for (slot, atom) in buf[..len].iter_mut().zip(hdr.cmd[..len].iter()) {
+                *slot = atom.load(Ordering::Relaxed);
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = hdr.seq.load(Ordering::Acquire);
+            if seq1 == seq2 {
+                let text = String::from_utf8_lossy(&buf[..len]).into_owned();
+                return Some((seq1, text));
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
+    /// 按 Seqlock 协议写入一条新指令（持有内部 `write_lock` 串行化并发写端，杜绝奇数/偶数撕裂）
+    pub fn write_command(&self, directive: &str) {
+        let Ok(_guard) = self.write_lock.lock() else {
+            return;
+        };
+        let bytes = directive.as_bytes();
+        let len = bytes.len().min(CONTROL_SHM_MAX_CMD_LEN);
+        // SAFETY: `self.ptr` 有效且全原子布局，Seqlock 协议按 odd -> payload -> even 顺序提交
+        let hdr = unsafe { &*self.ptr };
+        let mut cur = hdr.seq.load(Ordering::Acquire);
+        if (cur & 1) != 0 {
+            cur = cur.wrapping_add(1);
+        }
+        let writing = cur.wrapping_add(1);
+        hdr.seq.store(writing, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        for (&b, atom) in bytes[..len].iter().zip(hdr.cmd[..len].iter()) {
+            atom.store(b, Ordering::Relaxed);
+        }
+        hdr.len.store(len as u32, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        hdr.seq.store(writing.wrapping_add(1), Ordering::Release);
+    }
+}
 
 /// `SVC #0` 系统调用透传上下文（由 Milestone 2 `android::svc` 实现具体处理器）
 #[derive(Debug, Clone, Copy)]
@@ -1210,8 +1427,24 @@ pub struct HybridRuntime {
     last_reset_stamp: AtomicU64,
     /// 上一次应用单 Hook 热控制指令（`probe`/`trace`/`enable`/`disable`）时的文件戳+内容指纹
     last_hook_ctrl_sig: AtomicU64,
+    /// 上一次已消费的 `control` 文件指纹（防止未变更的旧 `control` 文件覆盖更新的 `ctrl.shm` / 直接控制指令）
+    last_file_ctrl_sig: AtomicU64,
     /// 当前生效的单 Hook 热控制规则快照（用于重放到稍后 `dlopen` / `RegisterNatives` 延迟挂载的 Hook）
     active_hook_overrides: RwLock<Vec<ControlDirective>>,
+    /// 进程内 0ms 零延迟共享内存控制页（`<app_cache>/runidbg/ctrl.shm`，供 Frida 等同进程脚本免导出符号联动）
+    control_shm: RwLock<Option<Arc<ControlShm>>>,
+    /// 快路径标志：是否已挂载 `ctrl.shm`
+    has_shm_control: AtomicBool,
+    /// 上一次已消费的 `ctrl.shm` 序列号
+    last_shm_seq: AtomicU64,
+    /// 直接编程控制指令单调序列号（供 `apply_control_directive_now` / `runidbg_agent_control`）
+    direct_ctrl_seq: AtomicU64,
+    /// 最近一次生效的控制源（`CTRL_SRC_*`），用于防止删除旧 `control` 文件误覆盖活跃 `ctrl.shm`/直接控制态
+    last_control_source: AtomicU8,
+    /// 串行化跨通道控制指令应用（仅在真正存在新指令的慢路径加锁，热路径完全无锁）
+    control_apply_lock: Mutex<()>,
+    /// 累计已通过 `trace_sink` 输出的 `.rtrace` 份数（供状态观测）
+    emitted_trace_count: AtomicU64,
 }
 
 static GLOBAL_RUNTIME: OnceLock<HybridRuntime> = OnceLock::new();
@@ -1240,7 +1473,15 @@ impl HybridRuntime {
             saw_remote_control: AtomicBool::new(false),
             last_reset_stamp: AtomicU64::new(0),
             last_hook_ctrl_sig: AtomicU64::new(0),
+            last_file_ctrl_sig: AtomicU64::new(0),
             active_hook_overrides: RwLock::new(Vec::new()),
+            control_shm: RwLock::new(None),
+            has_shm_control: AtomicBool::new(false),
+            last_shm_seq: AtomicU64::new(0),
+            direct_ctrl_seq: AtomicU64::new(0),
+            last_control_source: AtomicU8::new(CTRL_SRC_NONE),
+            control_apply_lock: Mutex::new(()),
+            emitted_trace_count: AtomicU64::new(0),
         }
     }
 
@@ -1260,6 +1501,8 @@ impl HybridRuntime {
         self.saw_remote_control.store(false, Ordering::Release);
         self.last_reset_stamp.store(0, Ordering::Release);
         self.last_hook_ctrl_sig.store(0, Ordering::Release);
+        self.last_file_ctrl_sig.store(0, Ordering::Release);
+        self.last_control_source.store(CTRL_SRC_NONE, Ordering::Release);
         if let Ok(mut ov) = self.active_hook_overrides.write() {
             ov.clear();
         }
@@ -1394,9 +1637,129 @@ impl HybridRuntime {
             .store(has_file || has_poller, Ordering::Release);
     }
 
-    /// 节流轮询录制控制开关（每 `CONTROL_POLL_INTERVAL_MS` 最多实际 I/O 一次，并发严格串行）
+    /// 挂载进程内 0ms 零延迟共享内存控制页（如 `<app_cache>/runidbg/ctrl.shm`）
+    pub fn attach_control_shm(&self, path: &Path) -> std::io::Result<Arc<ControlShm>> {
+        self.attach_control_shm_with_mode(path, true)
+    }
+
+    /// 挂载进程内共享内存控制页；`consume_existing == false` 时跳过已提交历史 seq（用于 `agent_init` 重配置）
+    pub fn attach_control_shm_with_mode(
+        &self,
+        path: &Path,
+        consume_existing: bool,
+    ) -> std::io::Result<Arc<ControlShm>> {
+        let shm = Arc::new(ControlShm::open_or_create(path)?);
+        let init_seq = if consume_existing {
+            0
+        } else {
+            shm.current_committed_seq()
+        };
+        if let Ok(mut guard) = self.control_shm.write() {
+            self.last_shm_seq.store(init_seq, Ordering::Release);
+            *guard = Some(Arc::clone(&shm));
+            self.has_shm_control.store(true, Ordering::Release);
+        }
+        if consume_existing {
+            self.poll_shm_control();
+        }
+        Ok(shm)
+    }
+
+    /// 卸载进程内共享内存控制页
+    pub fn detach_control_shm(&self) {
+        self.has_shm_control.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.control_shm.write() {
+            *guard = None;
+            self.last_shm_seq.store(0, Ordering::Release);
+        }
+    }
+
+    /// 0ms 原子检查共享内存控制页是否有新指令（无变更时仅 1 次原子读、零 syscall；
+    /// 有变更时在 `control_apply_lock` 下严格单调递增 `last_shm_seq` 并串行应用指令，杜绝乱序回退）
+    #[inline]
+    pub fn poll_shm_control(&self) {
+        if !self.has_shm_control.load(Ordering::Acquire) {
+            return;
+        }
+        let has_newer = {
+            let Ok(guard) = self.control_shm.try_read() else {
+                return;
+            };
+            let Some(shm) = guard.as_ref() else {
+                return;
+            };
+            let last = self.last_shm_seq.load(Ordering::Acquire);
+            shm.current_committed_seq() > last
+        };
+        if !has_newer {
+            return;
+        }
+        let Ok(_apply_guard) = self.control_apply_lock.lock() else {
+            return;
+        };
+        let Some((seq, cmd)) = ({
+            let Ok(guard) = self.control_shm.read() else {
+                return;
+            };
+            let Some(shm) = guard.as_ref() else {
+                return;
+            };
+            let last = self.last_shm_seq.load(Ordering::Acquire);
+            shm.try_read_if_newer(last)
+        }) else {
+            return;
+        };
+        let prev = self.last_shm_seq.load(Ordering::Acquire);
+        if seq <= prev {
+            return;
+        }
+        self.last_shm_seq.store(seq, Ordering::Release);
+        self.last_control_source.store(CTRL_SRC_SHM, Ordering::Release);
+        // 用高位区分 shm seq 与文件 mtime，确保跨通道绝不撞指纹
+        self.apply_present_directive(seq | (1u64 << 62), &cmd);
+    }
+
+    /// 立即同步应用一条控制指令文本（供 Frida Agent C ABI `runidbg_agent_control` 与编程式调用）
+    pub fn apply_control_directive_now(&self, content: &str) -> bool {
+        if parse_control_directives(content).is_empty() {
+            return false;
+        }
+        let Ok(_apply_guard) = self.control_apply_lock.lock() else {
+            return false;
+        };
+        let seq = self.direct_ctrl_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.last_control_source
+            .store(CTRL_SRC_DIRECT, Ordering::Release);
+        self.apply_present_directive(seq | (1u64 << 63), content);
+        true
+    }
+
+    /// 返回当前已挂载的活跃 Hook 数量
+    pub fn armed_hook_count(&self) -> usize {
+        self.hooks.read().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// 返回累计已输出的 `.rtrace` 份数
+    pub fn emitted_trace_count(&self) -> u64 {
+        self.emitted_trace_count.load(Ordering::Acquire)
+    }
+
+    /// 检查某个规范 PC 上是否已挂载活跃 Inline Hook（跨平台防重复挂钩）
+    pub fn has_hook_at_pc(&self, target_pc: u64) -> bool {
+        let canonical = untag_tbi(target_pc);
+        self.hooks
+            .read()
+            .map(|m| {
+                m.values()
+                    .any(|e| !e.disabled.load(Ordering::Acquire) && untag_tbi(e.target_pc) == canonical)
+            })
+            .unwrap_or(false)
+    }
+
+    /// 节流轮询录制控制开关（先 0ms 无锁检查 `ctrl.shm`，再按 `CONTROL_POLL_INTERVAL_MS` 节流检查文件/IPC）
     #[inline]
     pub fn poll_recording_switch(&self) {
+        self.poll_shm_control();
         if !self.has_control_source.load(Ordering::Acquire) {
             return;
         }
@@ -1425,6 +1788,7 @@ impl HybridRuntime {
 
     /// 立即同步轮询一次录制控制开关（绕过 200ms 节流，适用于初始化与单元测试）
     pub fn poll_recording_switch_now(&self) {
+        self.poll_shm_control();
         if !self.has_control_source.load(Ordering::Acquire) {
             return;
         }
@@ -1444,6 +1808,18 @@ impl HybridRuntime {
         self.control_poll_in_flight.store(false, Ordering::Release);
     }
 
+    fn apply_file_control_if_changed(&self, stamp: u64, content: &str) {
+        let Ok(_apply_guard) = self.control_apply_lock.lock() else {
+            return;
+        };
+        let sig = compute_control_sig(stamp, content);
+        let prev = self.last_file_ctrl_sig.swap(sig, Ordering::AcqRel);
+        if prev != sig {
+            self.last_control_source.store(CTRL_SRC_FILE, Ordering::Release);
+            self.apply_present_directive(stamp, content);
+        }
+    }
+
     fn poll_recording_switch_inner(&self) {
         let local_path = self
             .control_file_path
@@ -1460,9 +1836,9 @@ impl HybridRuntime {
                 self.saw_remote_control.store(true, Ordering::Release);
                 // 两端控制文件均存在时按较新 mtime 择优，避免旧的 app_cache/control 永久遮蔽 Root control
                 if rs != 0 && (ls == 0 || rs > ls) {
-                    self.apply_present_directive(rs, &rc);
+                    self.apply_file_control_if_changed(rs, &rc);
                 } else {
-                    self.apply_present_directive(ls, &lc);
+                    self.apply_file_control_if_changed(ls, &lc);
                 }
             }
             (Some((ls, lc)), remote_other) => {
@@ -1470,12 +1846,12 @@ impl HybridRuntime {
                 if matches!(remote_other, Some(ControlPollState::Absent) | None) {
                     self.saw_remote_control.store(false, Ordering::Release);
                 }
-                self.apply_present_directive(ls, &lc);
+                self.apply_file_control_if_changed(ls, &lc);
             }
             (None, Some(ControlPollState::Present { stamp: rs, content: rc })) => {
                 self.saw_local_control.store(false, Ordering::Release);
                 self.saw_remote_control.store(true, Ordering::Release);
-                self.apply_present_directive(rs, &rc);
+                self.apply_file_control_if_changed(rs, &rc);
             }
             (None, Some(ControlPollState::Busy)) => {
                 let local_was_seen = self.saw_local_control.swap(false, Ordering::AcqRel);
@@ -1494,6 +1870,17 @@ impl HybridRuntime {
     }
 
     fn clear_control_file_state(&self) {
+        let Ok(_apply_guard) = self.control_apply_lock.lock() else {
+            return;
+        };
+        self.last_file_ctrl_sig.store(0, Ordering::Release);
+        // 仅当最近一次生效的控制源来自 `control` 文件时才还原默认值；
+        // 若用户已通过 `ctrl.shm` 或 `runidbg_agent_control` 接管控制，清理旧 `control` 文件绝不破坏活跃 Frida 会话！
+        let prev_src = self.last_control_source.load(Ordering::Acquire);
+        if prev_src != CTRL_SRC_FILE && prev_src != CTRL_SRC_NONE {
+            return;
+        }
+        self.last_control_source.store(CTRL_SRC_NONE, Ordering::Release);
         self.last_reset_stamp.store(0, Ordering::Release);
         self.last_hook_ctrl_sig.store(0, Ordering::Release);
         if let Ok(mut ov) = self.active_hook_overrides.write() {
@@ -1516,13 +1903,7 @@ impl HybridRuntime {
         if directives.is_empty() {
             return;
         }
-        let content_hash = fnv1a_u64(content.as_bytes()).max(1);
-        let sig = if stamp != 0 {
-            stamp ^ content_hash.rotate_left(17)
-        } else {
-            content_hash
-        }
-        .max(1);
+        let sig = compute_control_sig(stamp, content);
         let hook_ctrl_is_new = self.last_hook_ctrl_sig.load(Ordering::Acquire) != sig;
         let new_hook_overrides: Vec<ControlDirective> = directives
             .iter()
@@ -1765,9 +2146,11 @@ impl HybridRuntime {
 
     /// 无竞态卸载单个 Hook：先置 `disabled` 让在途调用尾跳回退 -> 恢复原始字节 -> 移除表项
     pub fn uninstall_hook(&self, hook_id: u64) -> Result<(), String> {
+        let mut target_pc_to_release: Option<u64> = None;
         if let Ok(map) = self.hooks.read() {
             if let Some(entry) = map.get(&hook_id) {
                 entry.disabled.store(true, Ordering::Release);
+                target_pc_to_release = Some(entry.target_pc);
             }
         }
         let res = {
@@ -1789,6 +2172,12 @@ impl HybridRuntime {
             if let Ok(mut router) = self.router.write() {
                 router.bump_epoch();
             }
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            if let Some(pc) = target_pc_to_release {
+                crate::android::linker::runtime::release_armed_pc(pc);
+            }
+            #[cfg(not(any(target_os = "android", target_os = "linux")))]
+            let _ = target_pc_to_release;
         }
         res
     }
@@ -1820,6 +2209,8 @@ impl HybridRuntime {
         if let Ok(mut map) = self.hooks.write() {
             map.clear();
         }
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        crate::android::linker::runtime::clear_armed_pcs();
         if let Ok(mut r) = self.router.write() {
             r.clear_emulated_modules();
             r.clear_shadow_pages();
@@ -1829,6 +2220,8 @@ impl HybridRuntime {
         self.set_svc_handler(None);
         self.set_control_file(None);
         self.set_control_poller(None);
+        self.detach_control_shm();
+        self.emitted_trace_count.store(0, Ordering::Release);
         self.set_config(HybridConfig::default());
         Ok(())
     }
@@ -2221,6 +2614,7 @@ impl HybridRuntime {
         };
         match packed {
             Ok((rtrace_bytes, info)) => {
+                self.emitted_trace_count.fetch_add(1, Ordering::AcqRel);
                 sink(TraceOutputEvent {
                     hook_id: entry.hook_id,
                     hook_name: entry.name.clone(),
@@ -3559,6 +3953,17 @@ fn fnv1a_u64(bytes: &[u8]) -> u64 {
     h
 }
 
+#[inline]
+fn compute_control_sig(stamp: u64, content: &str) -> u64 {
+    let content_hash = fnv1a_u64(content.as_bytes()).max(1);
+    if stamp != 0 {
+        stamp ^ content_hash.rotate_left(17)
+    } else {
+        content_hash
+    }
+    .max(1)
+}
+
 fn monotonic_millis() -> u64 {
     #[cfg(unix)]
     {
@@ -3614,12 +4019,22 @@ pub(crate) fn read_local_control_file(path: &Path) -> Option<(u64, String)> {
     if !meta.is_file() {
         return None;
     }
-    let stamp = meta
+    let mut stamp = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // 混入 inode 与 ctime 纳秒，确保在内核粗粒度时钟 tick 内删后重建控制文件也能触发指纹变更
+        let ino_mix = meta.ino().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let ctime_mix = (meta.ctime() as u64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(meta.ctime_nsec() as u64);
+        stamp = stamp.wrapping_add(ino_mix ^ ctime_mix.rotate_left(17));
+    }
     let mut buf = [0u8; MAX_CONTROL_FILE_BYTES];
     let n = file.read(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf[..n]).into_owned();

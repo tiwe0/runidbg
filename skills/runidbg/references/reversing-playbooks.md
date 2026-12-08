@@ -1,4 +1,4 @@
-# Battle-Tested ARM64 Reversing Playbooks (`runidbg v0.6.1`)
+# Battle-Tested ARM64 Reversing Playbooks (`runidbg v0.6.2`)
 
 Concrete, proven recipes distilled from real stripped ARM64 obfuscated/VMP shared libraries.
 
