@@ -27,7 +27,7 @@ fn main() -> Result<()> {
         module.init_array.len()
     );
 
-    // 2. 引导执行 JNI_OnLoad（动态注册 com/demo/CryptoSigner.sign）
+    // 2. 引导执行 JNI_OnLoad 并打印动态注册的 Native 方法列表
     let jni_ver = emu.call_jni_onload(&module)?.expect("应导出 JNI_OnLoad");
     println!("[+] JNI_OnLoad 返回 0x{jni_ver:08x}");
     for reg in &emu.jni().registered_natives {
