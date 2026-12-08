@@ -438,6 +438,7 @@ pub mod runtime {
                 return 0;
             }
 
+            #[allow(clippy::unnecessary_cast)]
             let load_bias = info.dlpi_addr as u64;
             let phdrs = std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
 
@@ -1097,7 +1098,7 @@ pub mod runtime {
             if r_type != R_AARCH64_JUMP_SLOT && r_type != R_AARCH64_GLOB_DAT {
                 continue;
             }
-            let sym_idx = (r_info >> 32) as u64;
+            let sym_idx = r_info >> 32;
             let sym_va = m.symtab_va.checked_add(sym_idx * (m.syment as u64))?;
             if !vma_range_readable(vmas, sym_va, 24) {
                 continue;

@@ -16,7 +16,8 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
   - Added `frida`, `frida-attach`, `agent`, `agent-attach`, and `-u <user_id>` to `scripts/zygisk-trace.sh`, and switched `pull` to `cp + adb pull` with FD 3 isolation to eliminate Magisk/APatch/KernelSU `su` PTY `\r\n` binary corruption.
   - Verified end-to-end on real Android 15 hardware (`arm64-v8a`, PAC+TBI, Frida 17.15.3) including live `dlopen` + `JNI_OnLoad` + `RegisterNatives` dynamic JNI capture on 8.3 MB commercial `libtiny.so`.
 
-### Dumped / Obfuscated ELF64 Auto-Repair (`src/loader/elf.rs`, PR #3)
+### Offline Trace Analysis & Dumped ELF64 Auto-Repair (`src/tracer/analysis.rs`, `src/loader/elf.rs`, PR #3)
+- Improved offline `funcs` JNI vtable detection (`detect_jni_vtable_call`): falls back to concrete `.ext` `MEM_READ` pointer matching (TBI-aware) when compilers reload `JNIEnv*` from stack slots instead of `mov x0, Xenv`, and disambiguates `JavaVM::GetEnv` (`+0x30` with `JNI_VERSION_1_1..1_6`) from `JNIEnv::FindClass`.
 - Added automatic in-memory ELF64 repair for dumped/rebuilt `.so` images with zeroed/corrupt `PT_LOAD` `p_offset`/`p_filesz`, missing/unusable `DT_SYMTAB`/`DT_STRTAB`/`DT_HASH`, or corrupt section tables, preserving original guest `e_ehdr` bytes while allowing `goblin` and `runidbg-cli --elf` / `SymbolResolver` to load dumped binaries cleanly.
 
 ## [v0.6.1] - 2026-12-04

@@ -2915,12 +2915,12 @@ fn test_standalone_agent_lifecycle_hook_addr_and_rtrace() {
         // 状态 JSON 查询（含 NULL/0 探长与 ENOSPC 保护）
         let need_len = unsafe { runidbg_agent_status_json(std::ptr::null_mut(), 0) };
         assert!(need_len > 20);
-        let mut tiny = [0i8; 8];
+        let mut tiny = [0 as std::ffi::c_char; 8];
         assert_eq!(
             unsafe { runidbg_agent_status_json(tiny.as_mut_ptr(), tiny.len()) },
             -(libc::ENOSPC as isize)
         );
-        let mut buf = vec![0i8; (need_len as usize) + 64];
+        let mut buf = vec![0 as std::ffi::c_char; (need_len as usize) + 64];
         let written = unsafe { runidbg_agent_status_json(buf.as_mut_ptr(), buf.len()) };
         assert_eq!(written, need_len);
         let status_str = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
@@ -2932,7 +2932,7 @@ fn test_standalone_agent_lifecycle_hook_addr_and_rtrace() {
 
     #[cfg(not(feature = "agent"))]
     {
-        agent_init(Some(&cfg_json), std::ptr::null_mut()).expect("agent_init");
+        unsafe { agent_init(Some(&cfg_json), std::ptr::null_mut()) }.expect("agent_init");
         agent_hook_addr("agent_mix", page.base_va(), false).expect("agent_hook_addr");
         assert_eq!(f(0x10, 5), (0x10 ^ 0x5a) + 5);
         assert_eq!(rt.emitted_trace_count(), 0);

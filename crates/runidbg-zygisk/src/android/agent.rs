@@ -173,7 +173,10 @@ pub fn agent_version_cstr() -> &'static CStr {
 ///
 /// - `config_json`: `None` 或空白字符串表示使用默认 `HybridConfig`；
 /// - `jni_env`: 可选 `JNIEnv*`，非空时顺手挂载 `RegisterNatives` vtable Hook。
-pub fn agent_init(config_json: Option<&str>, jni_env: *mut c_void) -> Result<(), (i32, String)> {
+///
+/// # Safety
+/// 若 `jni_env` 非空，必须指向当前线程有效的 `JNIEnv` 结构体（调用方需保证解引用安全）。
+pub unsafe fn agent_init(config_json: Option<&str>, jni_env: *mut c_void) -> Result<(), (i32, String)> {
     let _init_guard = AGENT_INIT_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -690,8 +693,9 @@ pub unsafe extern "C" fn runidbg_agent_status_json(
         if buf_len <= bytes.len() {
             return -(libc::ENOSPC as isize);
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
-        *(buf as *mut u8).add(bytes.len()) = 0;
+        let dst = buf.cast::<u8>();
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        *dst.add(bytes.len()) = 0;
         bytes.len() as isize
     }))
     .unwrap_or(-(libc::EFAULT as isize))

@@ -2092,9 +2092,17 @@ fn is_mov_to_x0_from(op: u32, src_reg: u8) -> bool {
     (op & 0xFFFF_FC1F) == 0x9100_0000 && (((op >> 5) & 0x1F) as u8) == src_reg
 }
 
-/// 检测 `BLR Xn` 之前的 `JNIEnv` 典型二次解引用序列（严格校验无控制流跨界、无中间覆写且 `Xenv` 对应 `X0`）：
+/// 检测 `BLR Xn` 之前的 `JNIEnv` / `JavaVM` 典型二次解引用序列（严格校验无控制流跨界、无中间覆写且 `Xenv` 对应 `X0`）：
 /// `ldr Xv, [Xenv]` -> `ldr Xfn, [Xv, #jni_off]` -> `blr Xfn`
-fn detect_jni_vtable_call(reader: &TraceReader, blr_idx: usize, target_reg: u8) -> Option<&'static str> {
+/// 若编译器将 `JNIEnv*` 溢出到栈槽并从栈重载至 `X0`（而非 `mov x0, Xenv`），则通过 `.ext` 中 `vtable_idx`
+/// 的 `MEM_READ` 具体地址与 `cur_x0`（去 TBI 标签）比对完成精确匹配；同时按 `X2` 版本常量区分 `JavaVM::GetEnv` 与 `JNIEnv::FindClass`。
+fn detect_jni_vtable_call(
+    reader: &TraceReader,
+    blr_idx: usize,
+    target_reg: u8,
+    cur_x0: Option<u64>,
+    cur_x2: Option<u64>,
+) -> Option<(&'static str, &'static str)> {
     let blr_rec = reader.get(blr_idx)?;
     let lookback_start = blr_idx.saturating_sub(6);
     let mut fn_load_rn: Option<u8> = None;
@@ -2187,10 +2195,30 @@ fn detect_jni_vtable_call(reader: &TraceReader, blr_idx: usize, target_reg: u8) 
         }
         saw_mov_to_x0
     };
+    let env_matches_x0 = env_matches_x0 || {
+        // 兜底：若存在 `.ext` 访存事件，校验 `ldr Xv, [Xenv]` 实际读取的指针地址是否等于 BLR 时的 X0（支持栈槽重载与 Scudo TBI）
+        const TBI_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
+        cur_x0
+            .filter(|&x0| (x0 & TBI_MASK) >= 0x1_0000)
+            .zip(reader.get(vtable_idx))
+            .is_some_and(|(x0, vrec)| {
+                let x0_canon = x0 & TBI_MASK;
+                reader.ext_for_seq(vrec.seq_low32).iter().any(|er| {
+                    er.kind == ExtKind::MemRead as u8
+                        && er.size_or_reg == 8
+                        && (er.addr & TBI_MASK) == x0_canon
+                })
+            })
+    };
     if !env_matches_x0 {
         return None;
     }
-    jni_method_name_by_offset(off)
+    if off == 0x30
+        && cur_x2.is_some_and(|v| matches!(v, 0x10001 | 0x10002 | 0x10004 | 0x10006))
+    {
+        return Some(("JavaVM", "GetEnv"));
+    }
+    jni_method_name_by_offset(off).map(|m| ("JNIEnv", m))
 }
 
 struct FuncAcc {
@@ -2608,8 +2636,10 @@ pub fn identify_trace_functions(
                         start_idx: idx + 1,
                         insns: 0,
                     });
-                } else if let Some(jni_name) = detect_jni_vtable_call(reader, idx, rn) {
-                    let full_name = format!("JNIEnv::{jni_name}");
+                } else if let Some((iface, jni_name)) =
+                    detect_jni_vtable_call(reader, idx, rn, cur_regs[0], cur_regs[2])
+                {
+                    let full_name = format!("{iface}::{jni_name}");
                     let stat = ext_calls
                         .entry((full_name.clone(), "jni"))
                         .or_insert_with(|| ExternalCallStat {
