@@ -13,16 +13,18 @@
 //!   反向内存观察点（`WatchKind::Write / Read / Access`）。
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use unicorn_engine::unicorn_const::{MemType, Prot};
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
 use crate::backend::{capture_generic_context, BackendKind, BackendWithData, CpuBackend, CpuEngine};
+use crate::capture::{align_down_4k, untag_tbi, CapturePage, CaptureVmOp, RCAP_PAGE_SIZE};
+use crate::capture_replay::{rcap_perms_to_prot, OwnedPage};
 use crate::cpu::{CpuContext, RET_MAGIC_ADDR};
 use crate::emulator::{AndroidEmulator, EmuState};
 use crate::error::{EmuError, EmuResult};
@@ -32,7 +34,10 @@ use crate::loader::linker::{DynamicLinker, LinkerTapeState};
 use crate::loader::trampoline::TrampolineTapeState;
 use crate::os::vfs::VfsTapeState;
 use crate::snapshot::EmuSnapshot;
-use crate::tape::{is_zero_page, ReplayEvent, Tape, TapeEventLog, TapeFullState, TapeMeta, TapeSummary};
+use crate::tape::{
+    is_zero_page, ReplayEvent, Tape, TapeEventLog, TapeFullState, TapeMeta, TapeSummary,
+    EVENT_FLAG_CAPTURE_EXT,
+};
 
 /// 录制标志位
 pub const TT_FLAG_CAPTURE_CLOCK: u32 = 1 << 0;
@@ -163,6 +168,9 @@ struct EventBusInner {
     keyframe_event_offsets: Vec<(u64, u32)>,
     /// 录制期间命名的书签 `(insn, label)`
     bookmarks: Vec<(u64, String)>,
+    /// `.rcap` 转换录制专用：返回哨兵与 TBI 标记
+    capture_return_sentinel: u64,
+    capture_tbi: bool,
 }
 
 impl EventBusInner {
@@ -204,12 +212,16 @@ impl EventLogBus {
                 host_files: BTreeMap::new(),
                 keyframe_event_offsets: Vec::new(),
                 bookmarks: Vec::new(),
+                capture_return_sentinel: 0,
+                capture_tbi: false,
             }),
         }
     }
 
     pub fn new_replay(log: Arc<TapeEventLog>) -> Self {
         let start_insn = log.start_insn;
+        let sentinel = log.capture_return_sentinel;
+        let tbi = log.capture_tbi;
         Self {
             cur_insn: AtomicU64::new(start_insn),
             inner: Mutex::new(EventBusInner {
@@ -221,7 +233,16 @@ impl EventLogBus {
                 host_files: BTreeMap::new(),
                 keyframe_event_offsets: Vec::new(),
                 bookmarks: Vec::new(),
+                capture_return_sentinel: sentinel,
+                capture_tbi: tbi,
             }),
+        }
+    }
+
+    pub fn set_capture_ext(&self, return_sentinel: u64, tbi: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.capture_return_sentinel = return_sentinel;
+            g.capture_tbi = tbi;
         }
     }
 
@@ -333,6 +354,67 @@ impl EventLogBus {
         None
     }
 
+    /// 录制模式下记录 `.rcap` 转换而来的外部逃逸/SVC 边界返回（含新增页与 VM 拓扑变更）
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_external_escape(
+        &self,
+        target_pc: u64,
+        is_svc: bool,
+        terminate: bool,
+        ret_x: [u64; 9],
+        ret_q: [[u64; 2]; 8],
+        ret_nzcv: u64,
+        writes: Vec<(u64, Vec<u8>)>,
+        new_pages: Vec<CapturePage>,
+        vm_ops: Vec<CaptureVmOp>,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            if g.mode != BusMode::Record {
+                return;
+            }
+            let seq = g.seq;
+            g.seq += 1;
+            let insn = self.cur_insn();
+            g.events
+                .push(ReplayEvent::ExternalEscape(Box::new(
+                    crate::tape::ExternalEscapeEvent {
+                        insn,
+                        seq,
+                        target_pc,
+                        is_svc,
+                        terminate,
+                        ret_x,
+                        ret_q,
+                        ret_nzcv,
+                        writes,
+                        new_pages,
+                        vm_ops,
+                    },
+                )));
+        }
+    }
+
+    /// 回放模式下严格按 `replay_cursor` 消费下一条匹配的 `ExternalEscape` 事件
+    pub fn replay_external_escape(
+        &self,
+        target_pc: u64,
+        is_svc: bool,
+    ) -> Option<crate::tape::ExternalEscapeEvent> {
+        let mut g = self.inner.lock().ok()?;
+        if g.mode != BusMode::Replay {
+            return None;
+        }
+        let idx = g.replay_cursor;
+        if let Some(ReplayEvent::ExternalEscape(e)) = g.replay_events().get(idx) {
+            if e.is_svc == is_svc && (!is_svc && crate::capture::untag_tbi(e.target_pc) == crate::capture::untag_tbi(target_pc) || is_svc && e.target_pc == target_pc) {
+                let out = (**e).clone();
+                g.replay_cursor = idx + 1;
+                return Some(out);
+            }
+        }
+        None
+    }
+
     /// 关键帧捕获时记录精确的 `(kf_insn, events.len())` 锚点
     pub fn mark_keyframe_event_offset(&self, kf_insn: u64) {
         if let Ok(mut g) = self.inner.lock() {
@@ -383,6 +465,7 @@ impl EventLogBus {
                 ReplayEvent::ClockRead { insn, .. }
                 | ReplayEvent::JniCallback { insn, .. }
                 | ReplayEvent::ExternalMemWrite { insn, .. } => *insn,
+                ReplayEvent::ExternalEscape(e) => e.insn,
             };
             ins <= kf_insn
         })
@@ -394,6 +477,9 @@ impl EventLogBus {
         let mut flags = TT_FLAG_CAPTURE_CLOCK | TT_FLAG_CAPTURE_HOST_FS;
         if config.capture_jni {
             flags |= TT_FLAG_CAPTURE_JNI;
+        }
+        if g.capture_return_sentinel != 0 || g.capture_tbi {
+            flags |= EVENT_FLAG_CAPTURE_EXT;
         }
         TapeEventLog {
             timeline_version: crate::tape::EVENT_LOG_VERSION,
@@ -409,6 +495,8 @@ impl EventLogBus {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             events: g.events.clone(),
+            capture_return_sentinel: g.capture_return_sentinel,
+            capture_tbi: g.capture_tbi,
         }
     }
 }
@@ -483,6 +571,12 @@ impl RecordJniHandler {
 }
 
 impl JniHandler for RecordJniHandler {
+    fn has_class_hook(&self, class_name: &str) -> bool {
+        self.inner
+            .borrow()
+            .as_deref()
+            .is_some_and(|h| h.has_class_hook(class_name))
+    }
     fn find_class(&mut self, ctx: &mut JniContext<'_>, name: &str) -> JObjectRef {
         self.record_call(ctx, |&r| JValue::Object(r), JObjectRef::NULL, |h, c| {
             h.find_class(c, name)
@@ -1668,8 +1762,22 @@ impl ActiveTimeTravelRecorder {
                 emu.backend_kind()
             )));
         }
+        if let Some(mode) = emu.capture_mode() {
+            if !mode.is_deterministic() {
+                return Err(EmuError::Backend(format!(
+                    "`.rcap` -> `.rtape` 时间旅行录制仅支持 Deterministic 模式（当前为 {mode:?}；Hybrid/WhatIf 模式的桌面 HLE 与 VFS 分流事件无法保证完全离线确定性回放）"
+                )));
+            }
+        }
 
         let bus = Arc::new(EventLogBus::new_record());
+        let capture_sentinel = emu
+            .capture_archive()
+            .map(|a| a.meta.return_sentinel)
+            .unwrap_or(0);
+        if emu.has_capture() {
+            bus.set_capture_ext(capture_sentinel, true);
+        }
         let tape: Arc<Mutex<Option<Tape>>> = Arc::new(Mutex::new(None));
         let base_captured = Arc::new(AtomicBool::new(false));
         let linker_snapshot = Arc::new(Mutex::new(emu.linker().export_tape_state()));
@@ -1706,7 +1814,8 @@ impl ActiveTimeTravelRecorder {
         let hook_res = {
             let uc = emu.try_uc_mut().expect("Unicorn backend verified");
             uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
-                if addr == RET_MAGIC_ADDR {
+                let c_addr = untag_tbi(addr);
+                if c_addr == RET_MAGIC_ADDR || (capture_sentinel != 0 && c_addr == capture_sentinel) {
                     return;
                 }
                 let cur = bus_h.cur_insn();
@@ -1949,11 +2058,614 @@ struct MicroSnapshot {
 const MAX_KEYFRAME_CACHE: usize = 8;
 const MAX_MICRO_SNAPSHOTS: usize = 32;
 
+/// `scan_window` 运行期间挂载的外部逃逸/SVC 内存写观察点上下文。
+struct ActiveExternalWatch {
+    watchpoints: Vec<Watchpoint>,
+    hit_slot: Arc<Mutex<Option<TimeTravelStop>>>,
+    hit_found: Arc<AtomicBool>,
+    stop_next: Arc<AtomicBool>,
+    cur_pc: Arc<AtomicU64>,
+    win_end: u64,
+    stop_at_first: bool,
+}
+
+/// `.rcap` -> `.rtape` 离线回放专用的 ARM64 TBI 顶字节标签共享页表。
+#[derive(Default)]
+struct TtTbiState {
+    promoted_pages: HashMap<u64, OwnedPage>,
+    mapped_aliases: HashSet<u64>,
+}
+
+impl TtTbiState {
+    fn unmap_all(&mut self, uc: &mut Unicorn<'static, EmuState>) {
+        for alias in self.mapped_aliases.drain() {
+            let _ = uc.ctl_remove_cache(alias, alias.saturating_add(RCAP_PAGE_SIZE as u64));
+            let _ = uc.mem_unmap(alias, RCAP_PAGE_SIZE as u64);
+        }
+        let promoted: Vec<u64> = self.promoted_pages.keys().copied().collect();
+        for canon in promoted {
+            let _ = uc.ctl_remove_cache(canon, canon.saturating_add(RCAP_PAGE_SIZE as u64));
+            let _ = uc.mem_unmap(canon, RCAP_PAGE_SIZE as u64);
+            uc.get_data_mut().mem.remove_external_mapped_page(canon);
+        }
+        self.promoted_pages.clear();
+    }
+
+    fn unmap_range<'a>(&mut self, uc: &mut Unicorn<'a, EmuState>, start: u64, end: u64) {
+        let mut drop_aliases = Vec::new();
+        self.mapped_aliases.retain(|&a| {
+            let c = align_down_4k(untag_tbi(a));
+            if c >= start && c < end {
+                drop_aliases.push(a);
+                false
+            } else {
+                true
+            }
+        });
+        for a in drop_aliases {
+            let _ = uc.ctl_remove_cache(a, a.saturating_add(RCAP_PAGE_SIZE as u64));
+            let _ = uc.mem_unmap(a, RCAP_PAGE_SIZE as u64);
+        }
+        let drop_promoted: Vec<u64> = self
+            .promoted_pages
+            .keys()
+            .copied()
+            .filter(|&c| c >= start && c < end)
+            .collect();
+        for c in drop_promoted {
+            let _ = uc.ctl_remove_cache(c, c.saturating_add(RCAP_PAGE_SIZE as u64));
+            let _ = uc.mem_unmap(c, RCAP_PAGE_SIZE as u64);
+            self.promoted_pages.remove(&c);
+        }
+    }
+
+    fn flush_page_tb_with_aliases<'a>(&self, uc: &mut Unicorn<'a, EmuState>, canonical_page: u64) {
+        let canonical_page = align_down_4k(untag_tbi(canonical_page));
+        let _ = uc.ctl_remove_cache(
+            canonical_page,
+            canonical_page.saturating_add(RCAP_PAGE_SIZE as u64),
+        );
+        for &alias in &self.mapped_aliases {
+            if align_down_4k(untag_tbi(alias)) == canonical_page {
+                let _ = uc.ctl_remove_cache(alias, alias.saturating_add(RCAP_PAGE_SIZE as u64));
+            }
+        }
+    }
+}
+
+fn align_up_4k_tt(addr: u64) -> u64 {
+    addr.saturating_add((RCAP_PAGE_SIZE as u64) - 1) & !((RCAP_PAGE_SIZE as u64) - 1)
+}
+
+fn notify_external_writes(
+    active_watch: &Arc<Mutex<Option<ActiveExternalWatch>>>,
+    bus: &EventLogBus,
+    writes: &[(u64, Vec<u8>)],
+) {
+    let Ok(guard) = active_watch.lock() else {
+        return;
+    };
+    let Some(aw) = guard.as_ref() else {
+        return;
+    };
+    if aw.watchpoints.is_empty() || writes.is_empty() {
+        return;
+    }
+    let insn = bus.cur_insn().saturating_sub(1);
+    if insn >= aw.win_end {
+        return;
+    }
+    for (waddr, wbytes) in writes {
+        if wbytes.is_empty() {
+            continue;
+        }
+        let canon_waddr = untag_tbi(*waddr);
+        for wp in &aw.watchpoints {
+            let wp_canon = Watchpoint {
+                addr: untag_tbi(wp.addr),
+                len: wp.len,
+                kind: wp.kind,
+            };
+            let matched = wp.matches(*waddr, wbytes.len(), true)
+                || wp_canon.matches(canon_waddr, wbytes.len(), true);
+            if matched {
+                if aw.stop_at_first && aw.hit_found.swap(true, Ordering::Relaxed) {
+                    return;
+                }
+                let pc = aw.cur_pc.load(Ordering::Relaxed);
+                let canon_reported = canon_waddr.max(wp_canon.addr);
+                let reported_addr = wp
+                    .addr
+                    .wrapping_add(canon_reported.saturating_sub(wp_canon.addr));
+                let off = canon_reported.saturating_sub(canon_waddr) as usize;
+                let mut val_bytes = [0u8; 8];
+                if off < wbytes.len() {
+                    let take = (wbytes.len() - off).min(8);
+                    val_bytes[..take].copy_from_slice(&wbytes[off..off + take]);
+                }
+                let value = i64::from_le_bytes(val_bytes);
+                if let Ok(mut g) = aw.hit_slot.lock() {
+                    *g = Some(TimeTravelStop::Watchpoint {
+                        insn,
+                        pc,
+                        addr: reported_addr,
+                        access_addr: *waddr,
+                        size: wbytes.len(),
+                        kind: wp.kind,
+                        is_write: true,
+                        value,
+                    });
+                }
+                if aw.stop_at_first {
+                    aw.stop_next.store(true, Ordering::Relaxed);
+                    return;
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn ensure_tt_page_mapped<'a>(
+    uc: &mut Unicorn<'a, EmuState>,
+    canonical_page: u64,
+    prot: Prot,
+    data: Option<&[u8]>,
+    tbi_state: &Arc<Mutex<TtTbiState>>,
+    micro_dirty: &AtomicBool,
+) {
+    let is_mapped = uc.get_data().mem.is_page_mapped(canonical_page);
+    if !is_mapped {
+        if uc.get_data().mem.mapped_pages().len() >= 1_048_576 {
+            return;
+        }
+        if uc.mem_map(canonical_page, RCAP_PAGE_SIZE as u64, prot).is_ok() {
+            uc.get_data_mut()
+                .mem
+                .record_external_mapped_page(canonical_page, prot, "[tt:escape]");
+            micro_dirty.store(true, Ordering::Relaxed);
+        }
+    } else {
+        let _ = uc.mem_protect(canonical_page, RCAP_PAGE_SIZE as u64, prot);
+        if let Ok(st) = tbi_state.lock() {
+            for &alias in &st.mapped_aliases {
+                if align_down_4k(untag_tbi(alias)) == canonical_page {
+                    let _ = uc.mem_protect(alias, RCAP_PAGE_SIZE as u64, prot);
+                }
+            }
+        }
+        uc.get_data_mut()
+            .mem
+            .update_vma_page_perms(canonical_page, prot);
+    }
+    if let Some(bytes) = data {
+        if bytes.is_empty() {
+            // 空载荷代表全零页，无论新映射还是原地覆写都必须显式清零！
+            let zeroed_promoted = tbi_state.lock().ok().is_some_and(|st| {
+                if let Some(owned) = st.promoted_pages.get(&canonical_page) {
+                    owned.fill_zero();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !zeroed_promoted {
+                let zeros = [0u8; RCAP_PAGE_SIZE];
+                let _ = CpuBackend::mem_write(uc, canonical_page, &zeros);
+            }
+        } else if bytes.len() == RCAP_PAGE_SIZE {
+            let wrote_promoted = tbi_state.lock().ok().is_some_and(|st| {
+                if let Some(owned) = st.promoted_pages.get(&canonical_page) {
+                    owned.write_at(0, bytes);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !wrote_promoted {
+                let _ = CpuBackend::mem_write(uc, canonical_page, bytes);
+            }
+        }
+    }
+    if (prot & Prot::EXEC) != Prot::NONE {
+        if let Ok(st) = tbi_state.lock() {
+            st.flush_page_tb_with_aliases(uc, canonical_page);
+        } else {
+            let _ = uc.ctl_remove_cache(
+                canonical_page,
+                canonical_page.saturating_add(RCAP_PAGE_SIZE as u64),
+            );
+        }
+    }
+}
+
+fn apply_tt_escape_mem<'a>(
+    uc: &mut Unicorn<'a, EmuState>,
+    ev: &crate::tape::ExternalEscapeEvent,
+    tbi_state: &Arc<Mutex<TtTbiState>>,
+    micro_dirty: &AtomicBool,
+) {
+    if !ev.vm_ops.is_empty() || !ev.new_pages.is_empty() {
+        micro_dirty.store(true, Ordering::Relaxed);
+    }
+    for op in &ev.vm_ops {
+        match *op {
+            CaptureVmOp::Mmap { addr, len, prot } => {
+                if len == 0 || prot == 0 || len > crate::capture::MAX_RCAP_VM_OP_LEN {
+                    continue;
+                }
+                let raw = untag_tbi(addr);
+                let start = align_down_4k(raw);
+                let end = align_up_4k_tt(raw.saturating_add(len));
+                let p_prot = rcap_perms_to_prot(prot);
+                let mut p = start;
+                while p < end {
+                    ensure_tt_page_mapped(uc, p, p_prot, None, tbi_state, micro_dirty);
+                    p = p.saturating_add(RCAP_PAGE_SIZE as u64);
+                }
+            }
+            CaptureVmOp::Munmap { addr, len } => {
+                if len == 0 || len > crate::capture::MAX_RCAP_VM_OP_LEN {
+                    continue;
+                }
+                let raw = untag_tbi(addr);
+                let start = align_down_4k(raw);
+                let end = align_up_4k_tt(raw.saturating_add(len));
+                if let Ok(mut st) = tbi_state.lock() {
+                    st.unmap_range(uc, start, end);
+                }
+                let pages: Vec<u64> = uc
+                    .get_data()
+                    .mem
+                    .mapped_pages()
+                    .iter()
+                    .copied()
+                    .filter(|&mp| mp >= start && mp < end)
+                    .collect();
+                for p in pages {
+                    let _ = uc.ctl_remove_cache(p, p.saturating_add(RCAP_PAGE_SIZE as u64));
+                    let _ = uc.mem_unmap(p, RCAP_PAGE_SIZE as u64);
+                    uc.get_data_mut().mem.remove_external_mapped_page(p);
+                }
+            }
+            CaptureVmOp::Mprotect { addr, len, prot } => {
+                if len == 0 || len > crate::capture::MAX_RCAP_VM_OP_LEN {
+                    continue;
+                }
+                let raw = untag_tbi(addr);
+                let start = align_down_4k(raw);
+                let end = align_up_4k_tt(raw.saturating_add(len));
+                let p_prot = rcap_perms_to_prot(prot);
+                let pages: Vec<(u64, Prot)> = uc
+                    .get_data()
+                    .mem
+                    .mapped_pages()
+                    .iter()
+                    .copied()
+                    .filter(|&mp| mp >= start && mp < end)
+                    .map(|mp| {
+                        let old = uc
+                            .get_data()
+                            .mem
+                            .regions()
+                            .find(|r| r.start <= mp && r.end > mp)
+                            .map(|r| r.perms)
+                            .unwrap_or(Prot::NONE);
+                        (mp, old)
+                    })
+                    .collect();
+                for (p, old_prot) in pages {
+                    let _ = uc.mem_protect(p, RCAP_PAGE_SIZE as u64, p_prot);
+                    if let Ok(st) = tbi_state.lock() {
+                        for &alias in &st.mapped_aliases {
+                            if align_down_4k(untag_tbi(alias)) == p {
+                                let _ = uc.mem_protect(alias, RCAP_PAGE_SIZE as u64, p_prot);
+                            }
+                        }
+                        if ((old_prot | p_prot) & Prot::EXEC) != Prot::NONE {
+                            st.flush_page_tb_with_aliases(uc, p);
+                        }
+                    } else if ((old_prot | p_prot) & Prot::EXEC) != Prot::NONE {
+                        let _ = uc.ctl_remove_cache(p, p.saturating_add(RCAP_PAGE_SIZE as u64));
+                    }
+                    let _ = uc.ctl_flush_tlb();
+                    uc.get_data_mut().mem.update_vma_page_perms(p, p_prot);
+                }
+            }
+            CaptureVmOp::Mremap {
+                old_addr,
+                old_len,
+                new_addr,
+                new_len,
+            } => {
+                if new_len == 0
+                    || old_len > crate::capture::MAX_RCAP_VM_OP_LEN
+                    || new_len > crate::capture::MAX_RCAP_VM_OP_LEN
+                {
+                    continue;
+                }
+                let old_raw = untag_tbi(old_addr);
+                let new_raw = untag_tbi(new_addr);
+                let old_start = align_down_4k(old_raw);
+                let old_end = align_up_4k_tt(old_raw.saturating_add(old_len));
+                let new_start = align_down_4k(new_raw);
+                let new_end = align_up_4k_tt(new_raw.saturating_add(new_len));
+                let copy_len =
+                    (align_up_4k_tt(old_len.min(new_len)) as usize).min(64 * 1024 * 1024);
+                // 逐页快照源区间及原页权限，兼容稀疏映射页（空洞页不破坏相邻有效页拷贝）
+                let mut saved_pages: Vec<(u64, [u8; RCAP_PAGE_SIZE], Prot)> = Vec::new();
+                let mut off = 0u64;
+                while (off as usize) < copy_len {
+                    let src_page = old_start.saturating_add(off);
+                    let mut page_buf = [0u8; RCAP_PAGE_SIZE];
+                    if CpuBackend::mem_read(uc, src_page, &mut page_buf).is_ok() {
+                        let src_prot = uc
+                            .get_data()
+                            .mem
+                            .regions()
+                            .find(|r| r.start <= src_page && r.end > src_page)
+                            .map(|r| r.perms)
+                            .unwrap_or(Prot::READ | Prot::WRITE);
+                        saved_pages.push((off, page_buf, src_prot));
+                    }
+                    off = off.saturating_add(RCAP_PAGE_SIZE as u64);
+                }
+                let mut p = new_start;
+                while p < new_end {
+                    if !uc.get_data().mem.is_page_mapped(p) {
+                        let dst_prot = saved_pages
+                            .iter()
+                            .find(|&&(po, _, _)| new_start.saturating_add(po) == p)
+                            .map(|&(_, _, pr)| pr)
+                            .unwrap_or(Prot::READ | Prot::WRITE);
+                        ensure_tt_page_mapped(uc, p, dst_prot, None, tbi_state, micro_dirty);
+                    }
+                    p = p.saturating_add(RCAP_PAGE_SIZE as u64);
+                }
+                if new_start != old_start {
+                    for (page_off, page_buf, src_prot) in &saved_pages {
+                        let dst = new_start.saturating_add(*page_off);
+                        let write_len =
+                            RCAP_PAGE_SIZE.min(copy_len.saturating_sub(*page_off as usize));
+                        if write_len == 0 {
+                            continue;
+                        }
+                        let slice = &page_buf[..write_len];
+                        let wrote_promoted = tbi_state.lock().ok().is_some_and(|st| {
+                            if let Some(owned) = st.promoted_pages.get(&dst) {
+                                owned.write_at(0, slice);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if !wrote_promoted {
+                            let _ = CpuBackend::mem_write(uc, dst, slice);
+                        }
+                        let _ = uc.mem_protect(dst, RCAP_PAGE_SIZE as u64, *src_prot);
+                        uc.get_data_mut().mem.update_vma_page_perms(dst, *src_prot);
+                        let is_exec = (*src_prot & Prot::EXEC) != Prot::NONE
+                            || uc.get_data().mem.regions().any(|r| {
+                                r.start <= dst && r.end > dst && (r.perms & Prot::EXEC) != Prot::NONE
+                            });
+                        if is_exec {
+                            if let Ok(st) = tbi_state.lock() {
+                                st.flush_page_tb_with_aliases(uc, dst);
+                            } else {
+                                let _ = uc.ctl_remove_cache(
+                                    dst,
+                                    dst.saturating_add(RCAP_PAGE_SIZE as u64),
+                                );
+                            }
+                        }
+                    }
+                }
+                let old_pages: Vec<u64> = uc
+                    .get_data()
+                    .mem
+                    .mapped_pages()
+                    .iter()
+                    .copied()
+                    .filter(|&mp| mp >= old_start && mp < old_end && (mp < new_start || mp >= new_end))
+                    .collect();
+                for op_p in old_pages {
+                    if let Ok(mut st) = tbi_state.lock() {
+                        st.unmap_range(uc, op_p, op_p.saturating_add(RCAP_PAGE_SIZE as u64));
+                    }
+                    let _ = uc.ctl_remove_cache(
+                        op_p,
+                        op_p.saturating_add(RCAP_PAGE_SIZE as u64),
+                    );
+                    let _ = uc.mem_unmap(op_p, RCAP_PAGE_SIZE as u64);
+                    uc.get_data_mut().mem.remove_external_mapped_page(op_p);
+                }
+            }
+        }
+    }
+    for page in &ev.new_pages {
+        let prot = rcap_perms_to_prot(page.perms);
+        ensure_tt_page_mapped(
+            uc,
+            page.canonical_addr,
+            prot,
+            Some(page.data.as_slice()),
+            tbi_state,
+            micro_dirty,
+        );
+    }
+    for (waddr, wbytes) in &ev.writes {
+        if wbytes.is_empty() {
+            continue;
+        }
+        let start = untag_tbi(*waddr);
+        let end = start.saturating_add(wbytes.len() as u64);
+        let mut p = align_down_4k(start);
+        let mut touched_non_writable = false;
+        while p < end {
+            if !uc.get_data().mem.is_page_mapped(p) {
+                ensure_tt_page_mapped(
+                    uc,
+                    p,
+                    Prot::READ | Prot::WRITE,
+                    None,
+                    tbi_state,
+                    micro_dirty,
+                );
+                touched_non_writable = true;
+            } else {
+                let is_rw = uc.get_data().mem.regions().any(|r| {
+                    r.start <= p && r.end > p && (r.perms & Prot::WRITE) != Prot::NONE
+                });
+                if !is_rw {
+                    touched_non_writable = true;
+                }
+            }
+            p = p.saturating_add(RCAP_PAGE_SIZE as u64);
+        }
+        if touched_non_writable {
+            micro_dirty.store(true, Ordering::Relaxed);
+        }
+        if CpuBackend::mem_write(uc, start, wbytes).is_err() {
+            let mut p2 = align_down_4k(start);
+            while p2 < end {
+                let _ = uc.mem_protect(p2, RCAP_PAGE_SIZE as u64, Prot::ALL);
+                p2 = p2.saturating_add(RCAP_PAGE_SIZE as u64);
+            }
+            let _ = CpuBackend::mem_write(uc, start, wbytes);
+        }
+        // 若外部写入触及可执行页，刷清 Unicorn JIT TB 缓存防止执行陈旧机器码
+        let mut p_exec = align_down_4k(start);
+        while p_exec < end {
+            let is_exec = uc.get_data().mem.regions().any(|r| {
+                r.start <= p_exec && r.end > p_exec && (r.perms & Prot::EXEC) != Prot::NONE
+            });
+            if is_exec {
+                if let Ok(st) = tbi_state.lock() {
+                    st.flush_page_tb_with_aliases(uc, p_exec);
+                } else {
+                    let _ = uc.ctl_remove_cache(
+                        p_exec,
+                        p_exec.saturating_add(RCAP_PAGE_SIZE as u64),
+                    );
+                }
+            }
+            p_exec = p_exec.saturating_add(RCAP_PAGE_SIZE as u64);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TbiAliasAction {
+    Failed,
+    Continue,
+    StopAndRetry,
+}
+
+/// `.rcap` -> `.rtape` 离线回放专用的 TBI 缺页懒提升：把 canonical 页升级为共享 `OwnedPage` 并映射 TBI 别名页。
+#[allow(clippy::too_many_arguments)]
+fn try_promote_and_map_tbi_alias<'a>(
+    uc: &mut Unicorn<'a, EmuState>,
+    uc_page: u64,
+    canonical_page: u64,
+    is_write: bool,
+    is_fetch: bool,
+    is_prot_fault: bool,
+    tbi_state: &Arc<Mutex<TtTbiState>>,
+    micro_dirty: &AtomicBool,
+) -> TbiAliasAction {
+    if !uc.get_data().mem.is_page_mapped(canonical_page) {
+        return TbiAliasAction::Failed;
+    }
+    let base_prot = uc
+        .get_data()
+        .mem
+        .regions()
+        .find(|r| r.start <= canonical_page && r.end > canonical_page)
+        .map(|r| r.perms)
+        .unwrap_or(Prot::READ | Prot::WRITE);
+    let mut prot = base_prot;
+    if is_write {
+        prot |= Prot::WRITE;
+    }
+    if is_fetch {
+        prot |= Prot::EXEC;
+    }
+    let perms_upgraded = prot != base_prot;
+    let Ok(mut st) = tbi_state.lock() else {
+        return TbiAliasAction::Failed;
+    };
+    if let Some(owned) = st.promoted_pages.get(&canonical_page) {
+        let host_ptr = owned.as_void_ptr();
+        let mapped_ok =
+            if unsafe { uc.mem_map_ptr(uc_page, RCAP_PAGE_SIZE as u64, prot, host_ptr) }.is_ok() {
+                st.mapped_aliases.insert(uc_page);
+                micro_dirty.store(true, Ordering::Relaxed);
+                true
+            } else {
+                uc.mem_protect(uc_page, RCAP_PAGE_SIZE as u64, prot).is_ok()
+            };
+        if !mapped_ok {
+            return TbiAliasAction::Failed;
+        }
+        if perms_upgraded || is_prot_fault {
+            let _ = uc.mem_protect(canonical_page, RCAP_PAGE_SIZE as u64, prot);
+            for &alias in &st.mapped_aliases {
+                if align_down_4k(untag_tbi(alias)) == canonical_page {
+                    let _ = uc.mem_protect(alias, RCAP_PAGE_SIZE as u64, prot);
+                }
+            }
+            if (prot & Prot::EXEC) != Prot::NONE {
+                st.flush_page_tb_with_aliases(uc, canonical_page);
+            }
+            let _ = uc.ctl_flush_tlb();
+            uc.get_data_mut()
+                .mem
+                .update_vma_page_perms(canonical_page, prot);
+            micro_dirty.store(true, Ordering::Relaxed);
+            return TbiAliasAction::StopAndRetry;
+        }
+        return TbiAliasAction::Continue;
+    }
+    // 首次命中该 canonical 页的 TBI 别名：读取 4KB 内容 -> unmap canonical -> 双映射到同一 OwnedPage
+    // 注意 `mem_unmap` 会内部刷清 TLB，统一返回 `StopAndRetry` 跳出 cputlb.c 后在干净 TLB 下重试当前指令！
+    let mut snap = [0u8; RCAP_PAGE_SIZE];
+    if CpuBackend::mem_read(uc, canonical_page, &mut snap).is_err() {
+        return TbiAliasAction::Failed;
+    }
+    let owned = OwnedPage::new_zeroed();
+    owned.write_at(0, &snap);
+    let host_ptr = owned.as_void_ptr();
+    if (prot & Prot::EXEC) != Prot::NONE {
+        st.flush_page_tb_with_aliases(uc, canonical_page);
+    }
+    if uc.mem_unmap(canonical_page, RCAP_PAGE_SIZE as u64).is_err() {
+        return TbiAliasAction::Failed;
+    }
+    if unsafe { uc.mem_map_ptr(canonical_page, RCAP_PAGE_SIZE as u64, prot, host_ptr) }.is_err() {
+        return TbiAliasAction::Failed;
+    }
+    if unsafe { uc.mem_map_ptr(uc_page, RCAP_PAGE_SIZE as u64, prot, host_ptr) }.is_err() {
+        st.promoted_pages.insert(canonical_page, owned);
+        return TbiAliasAction::Failed;
+    }
+    st.promoted_pages.insert(canonical_page, owned);
+    st.mapped_aliases.insert(uc_page);
+    if perms_upgraded {
+        uc.get_data_mut()
+            .mem
+            .update_vma_page_perms(canonical_page, prot);
+    }
+    let _ = uc.ctl_flush_tlb();
+    micro_dirty.store(true, Ordering::Relaxed);
+    TbiAliasAction::StopAndRetry
+}
+
 /// `.rtape` 二期时间旅行播放器（支持精确 `seek_insn`、单步前进/回退、`continue_backward` 与反向观察点）
 pub struct TimeTravelPlayer {
     tape: Tape,
     event_log: Arc<TapeEventLog>,
     bus: Arc<EventLogBus>,
+    /// 注意：字段声明顺序必须在 `tbi_state` 之前，保证 Drop 时先关闭 Unicorn 再释放 `OwnedPage`！
     emu: AndroidEmulator,
     cur_insn: u64,
     /// LRU 物化关键帧缓存：`(keyframe_idx, TapeFullState)`
@@ -1962,6 +2674,30 @@ pub struct TimeTravelPlayer {
     micro_ring: VecDeque<MicroSnapshot>,
     /// 是否已切出录制轨道进入实时分叉执行
     live_forked: bool,
+    /// `.rcap` -> `.rtape` 外部逃逸回放触发 `emu_stop()` 后待恢复的 `LR`（0 表示无）
+    pending_escape_lr: Arc<AtomicU64>,
+    /// `.rcap` -> `.rtape` 终止型外部逃逸/SVC（`nonlocal_return` / `exit_group`）停机标记
+    pending_escape_terminate: Arc<AtomicBool>,
+    /// `MEM_PROT` / TBI 懒提升后需跳出 `cputlb.c` 重试当前指令（0=无, 1=取指重试, 2=数据访存重试）
+    pending_prot_retry: Arc<AtomicU8>,
+    /// `.rcap` 转换磁带的返回哨兵地址（0 表示默认 `RET_MAGIC_ADDR`）
+    capture_sentinel: u64,
+    /// 窗口扫描期间注入给外部逃逸/SVC 回调的观察点上下文
+    active_watch: Arc<Mutex<Option<ActiveExternalWatch>>>,
+    /// 外部逃逸触碰了非可写页或 VM 拓扑时置位，驱动清空 `micro_ring` 防止陈旧微快照
+    micro_dirty: Arc<AtomicBool>,
+    /// TBI 顶字节标签共享页（声明在 `emu` 之后，且 `Drop` 中主动卸载）
+    tbi_state: Arc<Mutex<TtTbiState>>,
+}
+
+impl Drop for TimeTravelPlayer {
+    fn drop(&mut self) {
+        if let Some(uc) = self.emu.try_uc_mut() {
+            if let Ok(mut st) = self.tbi_state.lock() {
+                st.unmap_all(uc);
+            }
+        }
+    }
 }
 
 impl TimeTravelPlayer {
@@ -1989,6 +2725,211 @@ impl TimeTravelPlayer {
         emu.vfs_mut()
             .set_replay_host_files(event_log.host_files.iter().cloned().collect());
 
+        // 若事件日志包含 `.rcap` 转换而来的 `ExternalEscape` / 返回哨兵 / TBI 标记，挂载外部逃逸回放缺页 Hook 与 SVC 拦截器
+        let pending_escape_lr = Arc::new(AtomicU64::new(0));
+        let pending_escape_terminate = Arc::new(AtomicBool::new(false));
+        let pending_prot_retry = Arc::new(AtomicU8::new(0));
+        let active_watch: Arc<Mutex<Option<ActiveExternalWatch>>> = Arc::new(Mutex::new(None));
+        let micro_dirty = Arc::new(AtomicBool::new(false));
+        let tbi_state = Arc::new(Mutex::new(TtTbiState::default()));
+        let capture_sentinel = event_log.capture_return_sentinel;
+        let capture_tbi = event_log.capture_tbi;
+        let has_ext_escapes = event_log
+            .events
+            .iter()
+            .any(|e| matches!(e, ReplayEvent::ExternalEscape(_)));
+        if has_ext_escapes || capture_sentinel != 0 || capture_tbi {
+            let bus_mem = Arc::clone(&bus);
+            let esc_lr_slot = Arc::clone(&pending_escape_lr);
+            let esc_term_slot = Arc::clone(&pending_escape_terminate);
+            let prot_retry_slot = Arc::clone(&pending_prot_retry);
+            let aw_mem = Arc::clone(&active_watch);
+            let dirty_mem = Arc::clone(&micro_dirty);
+            let tbi_mem = Arc::clone(&tbi_state);
+            let sentinel_mem = if capture_sentinel != 0 {
+                capture_sentinel
+            } else {
+                RET_MAGIC_ADDR
+            };
+            if let Some(uc) = emu.try_uc_mut() {
+                let _ = uc.add_mem_hook(
+                    unicorn_engine::unicorn_const::HookType::MEM_UNMAPPED
+                        | unicorn_engine::unicorn_const::HookType::MEM_PROT,
+                    1,
+                    0,
+                    move |uc, mem_type, addr, _size, _val| {
+                        let is_fetch =
+                            matches!(mem_type, MemType::FETCH_UNMAPPED | MemType::FETCH_PROT);
+                        let is_write =
+                            matches!(mem_type, MemType::WRITE_UNMAPPED | MemType::WRITE_PROT);
+                        let is_prot_fault = matches!(
+                            mem_type,
+                            MemType::WRITE_PROT | MemType::FETCH_PROT | MemType::READ_PROT
+                        );
+                        let canonical = untag_tbi(addr);
+                        if is_fetch && (canonical == sentinel_mem || canonical == RET_MAGIC_ADDR) {
+                            let _ = uc.emu_stop();
+                            return false;
+                        }
+                        if is_fetch {
+                            // 若开启 TBI 且带顶字节标签的 PC 指向已映射且具有 EXEC 权限的 canonical 代码页，先提升并映射 TBI 代码页；
+                            // 绝不把仅含 READ 权限的外部页误提升为可执行页，确保其落入外部逃逸回放！
+                            if capture_tbi {
+                                let uc_page = align_down_4k(addr);
+                                let canonical_page = align_down_4k(canonical);
+                                let canonical_is_exec = uc.get_data().mem.regions().any(|r| {
+                                    r.start <= canonical_page
+                                        && r.end > canonical_page
+                                        && (r.perms & Prot::EXEC) != Prot::NONE
+                                });
+                                if uc_page != canonical_page && canonical_is_exec {
+                                    return match try_promote_and_map_tbi_alias(
+                                        uc,
+                                        uc_page,
+                                        canonical_page,
+                                        false,
+                                        true,
+                                        is_prot_fault,
+                                        &tbi_mem,
+                                        &dirty_mem,
+                                    ) {
+                                        TbiAliasAction::Continue => true,
+                                        TbiAliasAction::StopAndRetry => {
+                                            prot_retry_slot.store(1, Ordering::Release);
+                                            let _ = uc.emu_stop();
+                                            false
+                                        }
+                                        TbiAliasAction::Failed => false,
+                                    };
+                                }
+                            }
+                            // 再检查外部逃逸（支持 cur_insn == end_insn 的尾调用逃逸！）
+                            if let Some(ev) = bus_mem.replay_external_escape(canonical, false) {
+                                let lr = uc.reg_read(RegisterARM64::LR).unwrap_or(sentinel_mem);
+                                const TT_RET_REGS: [RegisterARM64; 9] = [
+                                    RegisterARM64::X0,
+                                    RegisterARM64::X1,
+                                    RegisterARM64::X2,
+                                    RegisterARM64::X3,
+                                    RegisterARM64::X4,
+                                    RegisterARM64::X5,
+                                    RegisterARM64::X6,
+                                    RegisterARM64::X7,
+                                    RegisterARM64::X8,
+                                ];
+                                const TT_Q_REGS: [RegisterARM64; 8] = [
+                                    RegisterARM64::Q0,
+                                    RegisterARM64::Q1,
+                                    RegisterARM64::Q2,
+                                    RegisterARM64::Q3,
+                                    RegisterARM64::Q4,
+                                    RegisterARM64::Q5,
+                                    RegisterARM64::Q6,
+                                    RegisterARM64::Q7,
+                                ];
+                                for (i, &r) in TT_RET_REGS.iter().enumerate() {
+                                    let _ = uc.reg_write(r, ev.ret_x[i]);
+                                }
+                                for (i, &qr) in TT_Q_REGS.iter().enumerate() {
+                                    let mut raw = [0u8; 16];
+                                    raw[0..8].copy_from_slice(&ev.ret_q[i][0].to_le_bytes());
+                                    raw[8..16].copy_from_slice(&ev.ret_q[i][1].to_le_bytes());
+                                    let _ = uc.reg_write_long(qr, &raw);
+                                }
+                                let _ = uc.reg_write(RegisterARM64::NZCV, ev.ret_nzcv);
+                                apply_tt_escape_mem(uc, &ev, &tbi_mem, &dirty_mem);
+                                notify_external_writes(&aw_mem, &bus_mem, &ev.writes);
+                                if ev.terminate {
+                                    esc_term_slot.store(true, Ordering::Release);
+                                } else {
+                                    esc_lr_slot.store(lr, Ordering::Release);
+                                }
+                                let _ = uc.emu_stop();
+                                return false;
+                            }
+                            return false;
+                        }
+                        // ARM64 TBI 数据访存别名页与 canonical 只读页写升级支持（与 capture_replay 保持一致）
+                        let uc_page = align_down_4k(addr);
+                        let canonical_page = align_down_4k(canonical);
+                        if capture_tbi && uc_page != canonical_page {
+                            return match try_promote_and_map_tbi_alias(
+                                uc,
+                                uc_page,
+                                canonical_page,
+                                is_write,
+                                false,
+                                is_prot_fault,
+                                &tbi_mem,
+                                &dirty_mem,
+                            ) {
+                                TbiAliasAction::Continue => true,
+                                TbiAliasAction::StopAndRetry => {
+                                    prot_retry_slot.store(2, Ordering::Release);
+                                    let _ = uc.emu_stop();
+                                    false
+                                }
+                                TbiAliasAction::Failed => false,
+                            };
+                        }
+                        if mem_type == MemType::WRITE_PROT
+                            && uc_page == canonical_page
+                            && uc.get_data().mem.is_page_mapped(canonical_page)
+                        {
+                            let cur = uc
+                                .get_data()
+                                .mem
+                                .regions()
+                                .find(|r| r.start <= canonical_page && r.end > canonical_page)
+                                .map(|r| r.perms)
+                                .unwrap_or(Prot::READ);
+                            let new_prot = cur | Prot::WRITE;
+                            let _ = uc.mem_protect(canonical_page, RCAP_PAGE_SIZE as u64, new_prot);
+                            if let Ok(st) = tbi_mem.lock() {
+                                for &alias in &st.mapped_aliases {
+                                    if align_down_4k(untag_tbi(alias)) == canonical_page {
+                                        let _ = uc.mem_protect(
+                                            alias,
+                                            RCAP_PAGE_SIZE as u64,
+                                            new_prot,
+                                        );
+                                    }
+                                }
+                                if (new_prot & Prot::EXEC) != Prot::NONE {
+                                    st.flush_page_tb_with_aliases(uc, canonical_page);
+                                }
+                            }
+                            let _ = uc.ctl_flush_tlb();
+                            uc.get_data_mut()
+                                .mem
+                                .update_vma_page_perms(canonical_page, new_prot);
+                            dirty_mem.store(true, Ordering::Relaxed);
+                            // 停机退出 cputlb.c 并在新可写 TLB 下重试当前写指令（杜绝 TLB_DISCARD_WRITE 与 SIGBUS，天然兼容任意位宽）
+                            prot_retry_slot.store(2, Ordering::Release);
+                            let _ = uc.emu_stop();
+                            return false;
+                        }
+                        false
+                    },
+                );
+                let bus_svc = Arc::clone(&bus);
+                let aw_svc = Arc::clone(&active_watch);
+                let dirty_svc = Arc::clone(&micro_dirty);
+                let tbi_svc = Arc::clone(&tbi_state);
+                let esc_term_svc = Arc::clone(&pending_escape_terminate);
+                uc.get_data_mut().syscall_interceptor = Some(Box::new(move |uc, nr, _args| {
+                    let ev = bus_svc.replay_external_escape(nr, true)?;
+                    apply_tt_escape_mem(uc, &ev, &tbi_svc, &dirty_svc);
+                    notify_external_writes(&aw_svc, &bus_svc, &ev.writes);
+                    if ev.terminate {
+                        esc_term_svc.store(true, Ordering::Release);
+                        let _ = uc.emu_stop();
+                    }
+                    Some(ev.ret_x[0])
+                }));
+            }
+        }
+
         let start_insn = event_log.start_insn;
         let mut player = Self {
             tape,
@@ -1999,6 +2940,13 @@ impl TimeTravelPlayer {
             kf_cache: VecDeque::with_capacity(MAX_KEYFRAME_CACHE),
             micro_ring: VecDeque::with_capacity(MAX_MICRO_SNAPSHOTS),
             live_forked: false,
+            pending_escape_lr,
+            pending_escape_terminate,
+            pending_prot_retry,
+            capture_sentinel,
+            active_watch,
+            micro_dirty,
+            tbi_state,
         };
         player.restore_keyframe(0)?;
         Ok(player)
@@ -2063,10 +3011,15 @@ impl TimeTravelPlayer {
         Ok(state)
     }
 
-    /// 恢复至关键帧 `kf_idx`，并同步精确事件游标（自动清空旧窗口微快照环）
+    /// 恢复至关键帧 `kf_idx`，并同步精确事件游标（自动清空旧窗口微快照环与 TBI 别名映射）
     fn restore_keyframe(&mut self, kf_idx: usize) -> EmuResult<()> {
         let kf_insn = self.tape.keyframe_insn(kf_idx).unwrap_or(0);
         let state = self.get_keyframe_state(kf_idx)?;
+        if let Some(uc) = self.emu.try_uc_mut() {
+            if let Ok(mut st) = self.tbi_state.lock() {
+                st.unmap_all(uc);
+            }
+        }
         // 必须先退出 LiveFork 再调用 apply_tape_state，确保 restore_tape_state 按确定性回放路径保留 BCLK 与离线 sysroot 语义
         let was_forked = self.live_forked;
         self.bus.set_live_fork(false);
@@ -2080,6 +3033,7 @@ impl TimeTravelPlayer {
         self.live_forked = false;
         self.cur_insn = kf_insn;
         self.micro_ring.clear();
+        self.micro_dirty.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -2106,6 +3060,14 @@ impl TimeTravelPlayer {
 
         if self.emu.restore_snapshot(&self.micro_ring[idx].emu_snap).is_err() {
             return Ok(false);
+        }
+        // 微快照回滚后同步刷清 TBI 别名页 TB 缓存，防止自修改代码在 TBI 别名上执行陈旧 JIT 块
+        if let Some(uc) = self.emu.try_uc_mut() {
+            if let Ok(st) = self.tbi_state.lock() {
+                for &alias in &st.mapped_aliases {
+                    let _ = uc.ctl_remove_cache(alias, alias.saturating_add(RCAP_PAGE_SIZE as u64));
+                }
+            }
         }
         // 先退出 LiveFork 再调用 restore_tape_state，避免 is_tt_replaying() 返回 false 导致 boot_clock_ns/sysroot_mounts 误走实钟分支
         let was_forked = self.live_forked;
@@ -2191,21 +3153,29 @@ impl TimeTravelPlayer {
 
     /// 底层 Unicorn 确定性重放循环：从当前 `cur_insn` 精准执行到 `stop_insn`（自动跨越多次调用边界）
     fn run_replay_until(&mut self, stop_insn: u64) -> EmuResult<()> {
+        let cap_sent = self.capture_sentinel;
+        let stop_addr = if cap_sent != 0 {
+            cap_sent
+        } else {
+            RET_MAGIC_ADDR
+        };
+        let is_stop_pc =
+            |p: u64| untag_tbi(p) == RET_MAGIC_ADDR || (cap_sent != 0 && untag_tbi(p) == cap_sent);
         while self.cur_insn < stop_insn {
             let mut pc = self.emu.cpu().reg_read(RegisterARM64::PC)?;
-            if pc == RET_MAGIC_ADDR {
+            if is_stop_pc(pc) {
                 if let Some(cb_idx) = self.tape.call_boundary_keyframe_at(self.cur_insn) {
                     self.restore_keyframe(cb_idx)?;
                     pc = self.emu.cpu().reg_read(RegisterARM64::PC)?;
-                    if pc == RET_MAGIC_ADDR {
+                    if is_stop_pc(pc) {
                         return Err(EmuError::Backend(format!(
-                            "时间旅行调用边界关键帧 #{cb_idx} (insn={}) 仍位于 RET_MAGIC_ADDR",
+                            "时间旅行调用边界关键帧 #{cb_idx} (insn={}) 仍位于返回哨兵地址",
                             self.cur_insn
                         )));
                     }
                 } else {
                     return Err(EmuError::Backend(format!(
-                        "时间旅行重放提前返回到 RET_MAGIC_ADDR @ insn={} (target={stop_insn})",
+                        "时间旅行重放提前返回到哨兵地址 0x{pc:016x} @ insn={} (target={stop_insn})",
                         self.cur_insn
                     )));
                 }
@@ -2220,7 +3190,8 @@ impl TimeTravelPlayer {
                 })?;
                 uc.get_data_mut().tt_stopped_at_pc = false;
                 uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
-                    if addr == RET_MAGIC_ADDR {
+                    let c_addr = untag_tbi(addr);
+                    if c_addr == RET_MAGIC_ADDR || (cap_sent != 0 && c_addr == cap_sent) {
                         return;
                     }
                     let cur = bus_h.cur_insn();
@@ -2245,14 +3216,39 @@ impl TimeTravelPlayer {
 
             let res = {
                 let uc = self.emu.try_uc_mut().expect("Unicorn backend");
-                let r = uc.emu_start(pc, RET_MAGIC_ADDR, 0, 0);
+                self.pending_escape_lr.store(0, Ordering::Release);
+                self.pending_escape_terminate.store(false, Ordering::Release);
+                self.pending_prot_retry.store(0, Ordering::Release);
+                let r = uc.emu_start(pc, stop_addr, 0, 0);
                 let _ = uc.remove_hook(hook_id);
                 uc.get_data_mut().tt_stopped_at_pc = false;
                 r
             };
+            if self.micro_dirty.swap(false, Ordering::AcqRel) {
+                self.micro_ring.clear();
+            }
+            let prot_retry = self.pending_prot_retry.swap(0, Ordering::AcqRel);
+            if prot_retry != 0 {
+                if prot_retry == 2 {
+                    self.bus.dec_insn_on_crash();
+                }
+                self.cur_insn = self.bus.cur_insn();
+                continue;
+            }
             self.cur_insn = self.bus.cur_insn();
+            if self.pending_escape_terminate.swap(false, Ordering::AcqRel) {
+                break;
+            }
+            let esc_lr = self.pending_escape_lr.swap(0, Ordering::AcqRel);
+            if esc_lr != 0 {
+                let _ = self.emu.cpu_mut().reg_write(RegisterARM64::PC, esc_lr);
+                if self.cur_insn >= stop_insn {
+                    break;
+                }
+                continue;
+            }
             if let Err(err) = res {
-                if !stopped_by_hook.load(Ordering::Relaxed) {
+                if !stopped_by_hook.load(Ordering::Relaxed) && self.cur_insn < stop_insn {
                     return Err(EmuError::Backend(format!(
                         "时间旅行重放异常 @ insn={} (target={stop_insn}): {err:?}",
                         self.cur_insn
@@ -2506,17 +3502,25 @@ impl TimeTravelPlayer {
         let hit_slot: Arc<Mutex<Option<TimeTravelStop>>> = Arc::new(Mutex::new(None));
         let hit_found = Arc::new(AtomicBool::new(false));
         let stop_before_next_insn = Arc::new(AtomicBool::new(false));
+        let cap_sent = self.capture_sentinel;
+        let stop_addr = if cap_sent != 0 {
+            cap_sent
+        } else {
+            RET_MAGIC_ADDR
+        };
+        let is_stop_pc =
+            |p: u64| untag_tbi(p) == RET_MAGIC_ADDR || (cap_sent != 0 && untag_tbi(p) == cap_sent);
 
         while self.cur_insn < win_end {
             if stop_at_first && hit_found.load(Ordering::Relaxed) {
                 break;
             }
             let mut pc = self.emu.cpu().reg_read(RegisterARM64::PC)?;
-            if pc == RET_MAGIC_ADDR {
+            if is_stop_pc(pc) {
                 if let Some(cb_idx) = self.tape.call_boundary_keyframe_at(self.cur_insn) {
                     self.restore_keyframe(cb_idx)?;
                     pc = self.emu.cpu().reg_read(RegisterARM64::PC)?;
-                    if pc == RET_MAGIC_ADDR {
+                    if is_stop_pc(pc) {
                         break;
                     }
                 } else {
@@ -2539,15 +3543,31 @@ impl TimeTravelPlayer {
             let cur_pc_code = Arc::clone(&cur_pc_slot);
             let cur_pc_mem = Arc::clone(&cur_pc_slot);
 
+            if !watchpoints.is_empty() {
+                if let Ok(mut g) = self.active_watch.lock() {
+                    *g = Some(ActiveExternalWatch {
+                        watchpoints: watchpoints.to_vec(),
+                        hit_slot: Arc::clone(&hit_slot),
+                        hit_found: Arc::clone(&hit_found),
+                        stop_next: Arc::clone(&stop_before_next_insn),
+                        cur_pc: Arc::clone(&cur_pc_slot),
+                        win_end,
+                        stop_at_first,
+                    });
+                }
+            }
+
             let (code_hook, mem_hook) = {
                 let uc = self.emu.try_uc_mut().ok_or_else(|| {
                     EmuError::Backend("时间旅行扫描仅支持 Unicorn 后端".to_string())
                 })?;
                 uc.get_data_mut().tt_stopped_at_pc = false;
 
+                let bps_canon: HashSet<u64> = bps.iter().map(|&b| untag_tbi(b)).collect();
                 let code_hook = uc
                     .add_code_hook(0, u64::MAX, move |uc, addr, _size| {
-                        if addr == RET_MAGIC_ADDR {
+                        let c_addr = untag_tbi(addr);
+                        if c_addr == RET_MAGIC_ADDR || (cap_sent != 0 && c_addr == cap_sent) {
                             return;
                         }
                         if stop_at_first && stop_next_code.load(Ordering::Relaxed) {
@@ -2565,7 +3585,7 @@ impl TimeTravelPlayer {
                         }
                         cur_pc_code.store(addr, Ordering::Relaxed);
                         let skip_start_bp = stop_at_first && cur == win_start;
-                        if !skip_start_bp && bps.contains(&addr) {
+                        if !skip_start_bp && (bps.contains(&addr) || bps_canon.contains(&c_addr)) {
                             if !stop_at_first || !found_code.swap(true, Ordering::Relaxed) {
                                 if let Ok(mut g) = hit_code.lock() {
                                     *g = Some(TimeTravelStop::Breakpoint { insn: cur, pc: addr });
@@ -2596,14 +3616,25 @@ impl TimeTravelPlayer {
                             if insn >= win_end {
                                 return true;
                             }
+                            let canon_access = untag_tbi(access_addr);
                             for wp in &wps {
-                                if wp.matches(access_addr, size, is_write) {
+                                let wp_canon = Watchpoint {
+                                    addr: untag_tbi(wp.addr),
+                                    len: wp.len,
+                                    kind: wp.kind,
+                                };
+                                if wp.matches(access_addr, size, is_write)
+                                    || wp_canon.matches(canon_access, size, is_write)
+                                {
                                     if stop_at_first && found_mem.swap(true, Ordering::Relaxed) {
                                         return true;
                                     }
                                     let pc = cur_pc_mem.load(Ordering::Relaxed);
-                                    // 上报给 GDB 的地址必须落在 [wp.addr, wp.addr + wp.len) 内
-                                    let reported_addr = access_addr.max(wp.addr);
+                                    // 上报给 GDB 的地址必须落在 [wp.addr, wp.addr + wp.len) 内（保留 wp.addr 的 TBI 标签）
+                                    let canon_reported = canon_access.max(wp_canon.addr);
+                                    let reported_addr = wp
+                                        .addr
+                                        .wrapping_add(canon_reported.saturating_sub(wp_canon.addr));
                                     if let Ok(mut g) = hit_mem.lock() {
                                         *g = Some(TimeTravelStop::Watchpoint {
                                             insn,
@@ -2629,6 +3660,9 @@ impl TimeTravelPlayer {
                         Ok(h) => Some(h),
                         Err(e) => {
                             let _ = uc.remove_hook(code_hook);
+                            if let Ok(mut g) = self.active_watch.lock() {
+                                *g = None;
+                            }
                             return Err(EmuError::Backend(format!(
                                 "挂载观察点 mem_hook 失败: {e:?}"
                             )));
@@ -2648,12 +3682,18 @@ impl TimeTravelPlayer {
                         let _ = uc.remove_hook(mh);
                     }
                 }
+                if let Ok(mut g) = self.active_watch.lock() {
+                    *g = None;
+                }
                 return Err(err);
             }
 
             let res = {
                 let uc = self.emu.try_uc_mut().expect("Unicorn backend");
-                let r = uc.emu_start(pc, RET_MAGIC_ADDR, 0, 0);
+                self.pending_escape_lr.store(0, Ordering::Release);
+                self.pending_escape_terminate.store(false, Ordering::Release);
+                self.pending_prot_retry.store(0, Ordering::Release);
+                let r = uc.emu_start(pc, stop_addr, 0, 0);
                 let _ = uc.remove_hook(code_hook);
                 if let Some(mh) = mem_hook {
                     let _ = uc.remove_hook(mh);
@@ -2661,9 +3701,35 @@ impl TimeTravelPlayer {
                 uc.get_data_mut().tt_stopped_at_pc = false;
                 r
             };
+            if let Ok(mut g) = self.active_watch.lock() {
+                *g = None;
+            }
+            if self.micro_dirty.swap(false, Ordering::AcqRel) {
+                self.micro_ring.clear();
+            }
+            let prot_retry = self.pending_prot_retry.swap(0, Ordering::AcqRel);
+            if prot_retry != 0 {
+                if prot_retry == 2 {
+                    self.bus.dec_insn_on_crash();
+                }
+                self.cur_insn = self.bus.cur_insn();
+                continue;
+            }
             self.cur_insn = self.bus.cur_insn();
+            if self.pending_escape_terminate.swap(false, Ordering::AcqRel) {
+                break;
+            }
+            let esc_lr = self.pending_escape_lr.swap(0, Ordering::AcqRel);
+            if esc_lr != 0 {
+                let _ = self.emu.cpu_mut().reg_write(RegisterARM64::PC, esc_lr);
+                if (stop_at_first && hit_found.load(Ordering::Relaxed)) || self.cur_insn >= win_end
+                {
+                    break;
+                }
+                continue;
+            }
             if let Err(err) = res {
-                if !stopped_by_hook.load(Ordering::Relaxed) {
+                if !stopped_by_hook.load(Ordering::Relaxed) && self.cur_insn < win_end {
                     return Err(EmuError::Backend(format!(
                         "时间旅行窗口扫描异常 @ insn={} ([{win_start}, {win_end})): {err:?}",
                         self.cur_insn
@@ -2806,10 +3872,23 @@ impl TimeTravelPlayer {
                 || actual.fpcr != exp.fpcr
                 || actual.fpsr != exp.fpsr
             {
+                let mut diffs = Vec::new();
+                for i in 0..31 {
+                    if actual.x[i] != exp.x[i] {
+                        diffs.push(format!("X{i}:0x{:x}!=0x{:x}", actual.x[i], exp.x[i]));
+                    }
+                }
+                if (actual.pstate & 0xF000_0000) != (exp.pstate & 0xF000_0000) {
+                    diffs.push(format!("NZCV:0x{:x}!=0x{:x}", actual.pstate, exp.pstate));
+                }
                 return Err(EmuError::Backend(format!(
                     "时间旅行确定性校验漂移 @ keyframe #{kf_idx} (insn={target_insn}): \
-                     PC actual=0x{:x} expected=0x{:x}, SP actual=0x{:x} expected=0x{:x}",
-                    actual.pc, exp.pc, actual.sp, exp.sp
+                     PC actual=0x{:x} expected=0x{:x}, SP actual=0x{:x} expected=0x{:x}, diffs=[{}]",
+                    actual.pc,
+                    exp.pc,
+                    actual.sp,
+                    exp.sp,
+                    diffs.join(", ")
                 )));
             }
         }

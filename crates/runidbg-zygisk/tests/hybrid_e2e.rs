@@ -2965,3 +2965,235 @@ fn test_standalone_agent_lifecycle_hook_addr_and_rtrace() {
     reset_agent_state_for_tests();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_hybrid_capture_replay_rcap_and_desktop_bit_exact_roundtrip() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    // 外部原生 C 回调（不在模拟模块内，触发 NativeEscape）：向调用方栈上 out_ptr 写入 0x11223344 并返回 sum + 7
+    extern "C" fn external_helper(in_ptr: *const u8, len: usize, out_u32: *mut u32) -> u64 {
+        let mut acc: u64 = 0;
+        for i in 0..len {
+            // SAFETY: 测试调用方保证有效缓冲区
+            let b = unsafe { *in_ptr.add(i) };
+            acc = acc.wrapping_add(b as u64);
+        }
+        if !out_u32.is_null() {
+            unsafe { *out_u32 = (acc as u32).wrapping_mul(3) ^ 0x1122_3344 };
+        }
+        acc + 7
+    }
+
+    // 目标 ARM64 函数：fn(in_ptr: x0, len: x1, helper_fn: x2) -> u64
+    // 在栈上分配 out_u32，调用 helper_fn(in_ptr, len, &out_u32)，将返回值与 *out_u32 组合返回
+    let code = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-32]!
+        mov x29, sp
+        mov x9, x2
+        add x2, sp, #16
+        str wzr, [x2]
+        blr x9
+        ldr w10, [sp, #16]
+        add x0, x0, x10
+        ldp x29, x30, [sp], #32
+        ret
+        "#,
+    );
+
+    let captured = Arc::new(Mutex::new(Vec::<TraceOutputEvent>::new()));
+    let cap_clone = Arc::clone(&captured);
+    rt.set_config(HybridConfig {
+        package_name: "com.test.rcap".to_string(),
+        trace_level: TraceLevel::Full,
+        max_hits: 2,
+        capture_replay: true,
+        capture_jni_vtable: false,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        cap_clone.lock().unwrap().push(ev);
+    })));
+    rt.register_emulated_module(
+        "librcap_e2e.so",
+        code.base_va(),
+        code.end_va(),
+        vec![(code.base_va(), code.end_va())],
+    );
+    let _hid = rt
+        .install_hook("rcap_target", code.base_va(), code.base_va(), Some(2), code.is_jit)
+        .expect("install rcap_target");
+
+    let input = [1u8, 2, 3, 4, 5]; // sum = 15, helper ret = 22, out_u32 = (45 ^ 0x11223344)
+    let expected = (15u64 + 7) + ((15u32 * 3) ^ 0x1122_3344) as u64;
+    type TargetFn = extern "C" fn(*const u8, usize, usize) -> u64;
+    let f: TargetFn = unsafe { std::mem::transmute(code.base_va() as usize) };
+    let got = f(input.as_ptr(), input.len(), external_helper as *const () as usize);
+    assert_eq!(got, expected);
+
+    let evs = captured.lock().unwrap();
+    assert_eq!(evs.len(), 1);
+    let rcap_bytes = evs[0]
+        .rcap_bytes
+        .as_ref()
+        .expect("capture_replay=true must emit .rcap bytes");
+    let archive = runidbg_arm64_emu_tracer::CaptureArchive::decode_bytes(rcap_bytes)
+        .expect("decode emitted .rcap");
+    let summary = archive.summary();
+    assert_eq!(summary.escape_count, 1);
+    assert!(summary.initial_page_count >= 2);
+    assert!(summary.has_exit_state);
+    assert_eq!(summary.exit_x0, Some(expected));
+
+    // 卸载真机 Hook，将刚刚录下的真实 .rcap 交给桌面回放引擎做 1:1 bit-exact 校验！
+    rt.reset_for_tests().unwrap();
+
+    let mut desktop_emu = runidbg_arm64_emu_tracer::AndroidEmulator::from_loaded_capture(
+        archive,
+        runidbg_arm64_emu_tracer::CaptureLoadOptions {
+            mode: runidbg_arm64_emu_tracer::CaptureReplayMode::Deterministic,
+            policy: None,
+            package_name: None,
+        },
+    )
+    .expect("desktop load capture");
+    let res = desktop_emu
+        .resume_captured(runidbg_arm64_emu_tracer::CaptureResumeOptions {
+            max_instructions: 0,
+            verify_exit: true,
+        })
+        .expect("desktop deterministic replay");
+    assert_eq!(res.x0, expected);
+    assert_eq!(res.stats.replayed_escapes, 1);
+    let verify = res.verify.expect("verify report");
+    assert!(
+        verify.matched,
+        "desktop replay must be bit-exact with on-device exit state, mismatches: {:?}",
+        verify.mismatches
+    );
+
+    // 二次 reset_capture + 再次重放同样 100% 比特一致
+    desktop_emu.reset_capture().expect("reset_capture");
+    let res2 = desktop_emu
+        .resume_captured(runidbg_arm64_emu_tracer::CaptureResumeOptions {
+            max_instructions: 0,
+            verify_exit: true,
+        })
+        .expect("second deterministic replay");
+    assert_eq!(res2.x0, expected);
+    assert!(res2.verify.unwrap().matched);
+}
+
+#[test]
+fn test_capture_only_80_escapes_no_false_stall_and_nonzero_insns() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = HybridRuntime::global();
+    rt.reset_for_tests().unwrap();
+
+    extern "C" fn add_one(v: u64) -> u64 {
+        v + 1
+    }
+
+    // 循环调用外部函数 80 次（> 64 stall 阈值）：验证 capture_only 下 executed_insns 正常推进且绝不误判死循环！
+    let code = JitCodePage::from_asm(
+        r#"
+        stp x29, x30, [sp, #-48]!
+        stp x19, x20, [sp, #16]
+        str x21, [sp, #32]
+        mov x19, x0             // acc
+        mov x20, x1             // count (80)
+        mov x21, x2             // add_one fn
+    loop_top:
+        cbz x20, loop_done
+        mov x0, x19
+        blr x21
+        mov x19, x0
+        sub x20, x20, #1
+        b loop_top
+    loop_done:
+        mov x0, x19
+        ldr x21, [sp, #32]
+        ldp x19, x20, [sp, #16]
+        ldp x29, x30, [sp], #48
+        ret
+        "#,
+    );
+
+    let captured = Arc::new(Mutex::new(Vec::<TraceOutputEvent>::new()));
+    let cap_clone = Arc::clone(&captured);
+    rt.set_config(HybridConfig {
+        package_name: "com.test.caponly".to_string(),
+        trace_level: TraceLevel::Fast,
+        max_hits: 2,
+        capture_replay: true,
+        capture_jni_vtable: false,
+        ..Default::default()
+    });
+    rt.set_trace_sink(Some(Arc::new(move |ev| {
+        cap_clone.lock().unwrap().push(ev);
+    })));
+    rt.register_emulated_module(
+        "libcap_only_loop.so",
+        code.base_va(),
+        code.end_va(),
+        vec![(code.base_va(), code.end_va())],
+    );
+    let _hid = rt
+        .install_hook_with_options(
+            "loop80",
+            code.base_va(),
+            code.base_va(),
+            Some(2),
+            code.is_jit,
+            None,
+            runidbg_zygisk::config::HookFilterSpec {
+                capture_only: true,
+                capture_replay: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("install loop80");
+
+    type LoopFn = extern "C" fn(u64, u64, usize) -> u64;
+    let f: LoopFn = unsafe { std::mem::transmute(code.base_va() as usize) };
+    let got = f(10, 80, add_one as *const () as usize);
+    assert_eq!(got, 90);
+
+    let evs = captured.lock().unwrap();
+    assert_eq!(evs.len(), 1);
+    assert!(evs[0].rtrace_bytes.is_empty(), "capture_only should not emit .rtrace");
+    let rcap_bytes = evs[0].rcap_bytes.as_ref().expect("must emit .rcap");
+    let archive = runidbg_arm64_emu_tracer::CaptureArchive::decode_bytes(rcap_bytes).unwrap();
+    let s = archive.summary();
+    assert_eq!(s.escape_count, 80);
+    assert_eq!(s.exit_x0, Some(90));
+    assert!(
+        s.exit_insn_count.unwrap_or(0) >= 400,
+        "capture_only must record real executed_insns (got {:?})",
+        s.exit_insn_count
+    );
+
+    rt.reset_for_tests().unwrap();
+
+    // 桌面 1:1 回放 + bit-exact 校验
+    let mut desktop_emu = runidbg_arm64_emu_tracer::AndroidEmulator::from_loaded_capture(
+        archive,
+        runidbg_arm64_emu_tracer::CaptureLoadOptions {
+            mode: runidbg_arm64_emu_tracer::CaptureReplayMode::Deterministic,
+            policy: None,
+            package_name: None,
+        },
+    )
+    .unwrap();
+    let res = desktop_emu
+        .resume_captured(runidbg_arm64_emu_tracer::CaptureResumeOptions {
+            max_instructions: 0,
+            verify_exit: true,
+        })
+        .unwrap();
+    assert_eq!(res.x0, 90);
+    assert_eq!(res.stats.replayed_escapes, 80);
+    assert!(res.verify.unwrap().matched);
+}

@@ -1532,6 +1532,30 @@ impl TrampolineTable {
         self.name_to_addr.get(name).copied()
     }
 
+    /// 重置 `.rcap` What-If 单次执行期间产生的瞬态 HLE 状态（流句柄、zlib、线程栈、信号、PRNG、事件队列），
+    /// 供 `reset_capture()` 在多次改参重跑之间隔离运行态而不破坏跳板槽位或已注册符号。
+    pub(crate) fn reset_capture_transient_state(&mut self) {
+        self.pthread_keys.clear();
+        self.next_pthread_key = 1;
+        self.next_pthread_tid = 0x1001;
+        self.pending_threads.clear();
+        self.pthread_exit_stack.clear();
+        self.sigactions.clear();
+        self.sigmask = 0;
+        self.mmap_backings.clear();
+        self.stdio_streams.clear();
+        self.dir_streams.clear();
+        self.asset_streams.clear();
+        self.asset_dirs.clear();
+        self.zlib_streams.clear();
+        self.prop_infos.clear();
+        self.last_dlerror = None;
+        self.lcg48_state = 0x0000_1234_ABCD_330E;
+        self.pending_hle_events = [None, None, None];
+        self.pending_hle_len = 0;
+        self.last_egl_error = 0x3000;
+    }
+
     pub(crate) fn export_tape_state(&self) -> TrampolineTapeState {
         let mut slot_names = vec![String::new(); self.slots.len()];
         for (name, &addr) in &self.name_to_addr {
@@ -2397,7 +2421,7 @@ where
 }
 
 /// 执行具体的原生 Rust HLE 逻辑，并按 AAPCS64 将返回值写入 X0
-fn execute_hle_builtin<B, D, F>(uc: &mut B, builtin: HleBuiltin, get_state: &mut F)
+pub(crate) fn execute_hle_builtin<B, D, F>(uc: &mut B, builtin: HleBuiltin, get_state: &mut F)
 where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
@@ -2513,9 +2537,10 @@ where
                     let _ = uc.mem_write(raw + 8, &new_size.to_le_bytes());
                     let new_ptr = raw + 16;
                     let mut copied_len = 0u64;
-                    if old_ptr >= 16 {
+                    if crate::capture::untag_tbi(old_ptr) >= 16 {
                         let mut hdr = [0u8; 16];
-                        if uc.mem_read(old_ptr - 16, &mut hdr).is_ok() {
+                        let mut copied_via_hdr = false;
+                        if uc.mem_read(old_ptr.wrapping_sub(16), &mut hdr).is_ok() {
                             let magic = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
                             let old_sz = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
                             if magic == 0x4845_4150_424C_4B31 {
@@ -2525,8 +2550,31 @@ where
                                     && uc.mem_write(new_ptr, &data).is_ok()
                                 {
                                     copied_len = copy_len as u64;
+                                    copied_via_hdr = true;
                                 }
                             }
+                        }
+                        // What-If 兼容：真机 Scudo 捕获堆块不含 HEAPBLK1 头，按连续可读页边界安全拷贝至 min(new_size, readable)
+                        if !copied_via_hdr {
+                            let max_copy = (new_size as usize).min(16 * 1024 * 1024);
+                            let mut off = 0usize;
+                            let mut page_buf = [0u8; 4096];
+                            while off < max_copy {
+                                let cur = old_ptr.wrapping_add(off as u64);
+                                let page_rem = 4096 - ((cur as usize) & 0xFFF);
+                                let chunk = page_rem.min(max_copy - off);
+                                if uc.mem_read(cur, &mut page_buf[..chunk]).is_err() {
+                                    break;
+                                }
+                                if uc
+                                    .mem_write(new_ptr.wrapping_add(off as u64), &page_buf[..chunk])
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                off += chunk;
+                            }
+                            copied_len = off as u64;
                         }
                     }
                     let (tramp, mem, _) = get_state(uc.get_data_mut());
@@ -3310,7 +3358,12 @@ where
 
             let flags = uc.reg_read(RegisterARM64::X3).unwrap_or(0);
             let map_fixed = (flags & 0x10) != 0;
-            let req_hint = if map_fixed && hint != 0 { hint } else { 0 };
+            let clean_hint = crate::capture::untag_tbi(hint);
+            let req_hint = if map_fixed && clean_hint != 0 {
+                clean_hint
+            } else {
+                0
+            };
 
             let label = file_path
                 .as_deref()
@@ -3365,13 +3418,17 @@ where
         }
         HleBuiltin::Munmap => {
             // int munmap(void *addr, size_t length)
+            let clean_x0 = crate::capture::untag_tbi(x0);
             let backing = {
                 let (table, _, _) = get_state(uc.get_data_mut());
-                table.mmap_backings.remove(&x0)
+                table
+                    .mmap_backings
+                    .remove(&clean_x0)
+                    .or_else(|| table.mmap_backings.remove(&x0))
             };
             if let Some(b) = backing {
                 let mut buf = vec![0u8; b.len];
-                if b.len > 0 && uc.mem_read(x0, &mut buf).is_ok() {
+                if b.len > 0 && uc.mem_read(clean_x0, &mut buf).is_ok() {
                     let (_, _, vfs) = get_state(uc.get_data_mut());
                     vfs.write_at_path(&b.path, b.offset, &buf);
                 }
@@ -3379,7 +3436,7 @@ where
             let aligned_len = align_up(x1.max(PAGE_SIZE), PAGE_SIZE);
             let mut tmp_mem =
                 std::mem::replace(get_state(uc.get_data_mut()).1, MemoryManager::new(0, 0));
-            let _ = tmp_mem.munmap(uc, align_down(x0, PAGE_SIZE), aligned_len);
+            let _ = tmp_mem.munmap(uc, align_down(clean_x0, PAGE_SIZE), aligned_len);
             *get_state(uc.get_data_mut()).1 = tmp_mem;
             0
         }

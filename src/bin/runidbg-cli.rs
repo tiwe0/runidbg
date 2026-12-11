@@ -181,6 +181,9 @@ fn print_usage() {
            runidbg-cli debug <lib.so> <symbol|0xaddr> [--listen 127.0.0.1:1234] [--pkg PKG]   启动 GDB RSP 远程调试服务端（仅 Unicorn）\n\
            runidbg-cli debug --tape <file.rtape> [--checkpoint <idx|label>] [sym|0xaddr]      从 .rtape 磁带启动 GDB RSP（含二期 EVENT_LOG 时自动开启 rs/rc/watch 时间旅行调试）\n\
            runidbg-cli tape info <file.rtape>                                                 查看 .rtape 磁带检查点、时间轴事件与压缩统计\n\
+           runidbg-cli capture info <file.rcap> [--json]                                      查看 .rcap 真机捕获快照元信息与逃逸事件统计\n\
+           runidbg-cli capture replay <file.rcap> [--mode deterministic|hybrid|whatif]        桌面 1:1 确定性回放或 What-If 重跑 .rcap 捕获\n\
+                     [--verify] [--trace <out.rtrace> --level fast|reg-delta|full] [--capacity N] [--to-rtape <out.rtape>] [--max-insns N] [--json]\n\
            runidbg-cli asm \"<insns>\" [--pc <hex>]                                             使用内置 good64 汇编器将 ARM64 汇编转为机器码并反汇编校验\n\
            runidbg-cli init-types [dir]                                                       生成 runidbg.d.ts 类型声明\n\
            runidbg-cli dump <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--seq-range <start>..<end>] [--skip N] [--limit N]\n\
@@ -618,6 +621,353 @@ fn tape_command(args: &[String]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn capture_command(args: &[String]) -> Result<()> {
+    const TOP_USAGE: &str = "用法:\n  runidbg-cli capture info <file.rcap> [--json]\n  runidbg-cli capture replay <file.rcap> [--mode deterministic|hybrid|whatif] [--verify] [--trace <out.rtrace> --level fast|reg-delta|full --capacity <N>] [--to-rtape <out.rtape>] [--max-insns <N>] [--json]";
+    if args.is_empty() {
+        bail!("{TOP_USAGE}");
+    }
+    match args[0].as_str() {
+        "-h" | "--help" => {
+            eprintln!("{TOP_USAGE}");
+            Ok(())
+        }
+        "info" => {
+            let mut path: Option<PathBuf> = None;
+            let mut json_out = false;
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--json" => json_out = true,
+                    "-h" | "--help" => {
+                        eprintln!("用法: runidbg-cli capture info <file.rcap> [--json]");
+                        return Ok(());
+                    }
+                    other if other.starts_with('-') => {
+                        bail!("capture info 未知参数: {other}");
+                    }
+                    other => {
+                        if path.is_some() {
+                            bail!("capture info 多余参数: {other}");
+                        }
+                        path = Some(PathBuf::from(other));
+                    }
+                }
+            }
+            let path = path.ok_or_else(|| {
+                anyhow::anyhow!("用法: runidbg-cli capture info <file.rcap> [--json]")
+            })?;
+            let archive = runidbg_arm64_emu_tracer::CaptureArchive::load_file(&path)?;
+            let s = archive.summary();
+            if json_out {
+                let mods_json: Vec<String> = s.emulated_modules.iter().map(|m| json_str(m)).collect();
+                println!(
+                    "{{\"path\":{},\"package\":{},\"hook\":{},\"entryPc\":{},\"returnSentinel\":{},\"entrySp\":{},\"osPageSize\":{},\"mteEnabled\":{},\"terminatedReason\":{},\"hasExitState\":{},\"exitX0\":{},\"exitInsnCount\":{},\"moduleCount\":{},\"emulatedModules\":[{}],\"initialPages\":{},\"nonZeroPages\":{},\"tbiAliases\":{},\"hasJniMeta\":{},\"jniVtableSlots\":{},\"totalEvents\":{},\"escapes\":{},\"jniEscapes\":{},\"svcs\":{},\"memPatches\":{}}}",
+                    json_str(&path.display().to_string()),
+                    json_str(&s.package_name),
+                    json_str(&s.hook_name),
+                    json_str(&format!("0x{:x}", s.entry_pc)),
+                    json_str(&format!("0x{:x}", s.return_sentinel)),
+                    json_str(&format!("0x{:x}", s.entry_sp)),
+                    s.os_page_size,
+                    s.mte_enabled,
+                    json_str(s.terminated_reason.as_str()),
+                    s.has_exit_state,
+                    json_opt_u64_hex(s.exit_x0),
+                    s.exit_insn_count
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "null".to_string()),
+                    s.module_count,
+                    mods_json.join(","),
+                    s.initial_page_count,
+                    s.non_zero_page_count,
+                    s.tbi_alias_count,
+                    s.has_jni_meta,
+                    s.jni_vtable_slot_count,
+                    s.total_events,
+                    s.escape_count,
+                    s.jni_escape_count,
+                    s.svc_count,
+                    s.total_mem_patches,
+                );
+            } else {
+                println!(
+                    "RCAP v1 | 文件: {} | pkg={} | hook={}",
+                    path.display(),
+                    s.package_name,
+                    s.hook_name
+                );
+                println!(
+                    "  Entry PC=0x{:016x}  SP=0x{:016x}  Sentinel=0x{:016x}  OSPage={}B  MTE={}",
+                    s.entry_pc, s.entry_sp, s.return_sentinel, s.os_page_size, s.mte_enabled
+                );
+                println!(
+                    "  Pages: {} total ({} non-zero, {} TBI aliases) | Modules: {} (emulated: [{}])",
+                    s.initial_page_count,
+                    s.non_zero_page_count,
+                    s.tbi_alias_count,
+                    s.module_count,
+                    s.emulated_modules.join(", ")
+                );
+                println!(
+                    "  Events: {} total (escapes={}, jni_escapes={}, svcs={}, mem_patches={}) | JNI vtable slots={}",
+                    s.total_events,
+                    s.escape_count,
+                    s.jni_escape_count,
+                    s.svc_count,
+                    s.total_mem_patches,
+                    s.jni_vtable_slot_count
+                );
+                if let Some(x0) = s.exit_x0 {
+                    println!(
+                        "  Exit: reason={}  X0=0x{:016x}  insns={}",
+                        s.terminated_reason.as_str(),
+                        x0,
+                        s.exit_insn_count.unwrap_or(0)
+                    );
+                }
+            }
+            Ok(())
+        }
+        "replay" => {
+            let usage = "用法: runidbg-cli capture replay <file.rcap> [--mode deterministic|hybrid|whatif] [--verify] [--trace <out.rtrace> --level fast|reg-delta|full] [--capacity <N>] [--to-rtape <out.rtape>] [--max-insns <N>] [--json]";
+            if args.len() < 2 {
+                bail!("{usage}");
+            }
+            if matches!(args[1].as_str(), "-h" | "--help") {
+                eprintln!("{usage}");
+                return Ok(());
+            }
+            let mut path: Option<PathBuf> = None;
+            let mut mode = runidbg_arm64_emu_tracer::CaptureReplayMode::Deterministic;
+            let mut verify = false;
+            let mut trace_out: Option<PathBuf> = None;
+            let mut trace_level = runidbg_arm64_emu_tracer::tracer::TraceLevel::Full;
+            let mut trace_capacity_override: Option<usize> = None;
+            let mut rtape_out: Option<PathBuf> = None;
+            let mut max_insns = 0usize;
+            let mut json_out = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--mode" => {
+                        let v = take_flag_value(args, &mut i, "capture replay", "--mode")?;
+                        mode = runidbg_arm64_emu_tracer::CaptureReplayMode::parse_str(v)?;
+                    }
+                    "--verify" => {
+                        verify = true;
+                        i += 1;
+                    }
+                    "--trace" => {
+                        let v = take_flag_value(args, &mut i, "capture replay", "--trace")?;
+                        trace_out = Some(PathBuf::from(v));
+                    }
+                    "--level" => {
+                        let v = take_flag_value(args, &mut i, "capture replay", "--level")?;
+                        trace_level = match v.to_ascii_lowercase().as_str() {
+                            "fast" => runidbg_arm64_emu_tracer::tracer::TraceLevel::Fast,
+                            "reg-delta" | "reg_delta" | "regdelta" => {
+                                runidbg_arm64_emu_tracer::tracer::TraceLevel::RegDelta
+                            }
+                            "full" => runidbg_arm64_emu_tracer::tracer::TraceLevel::Full,
+                            other => bail!("无效的 --level `{other}`（支持 fast / reg-delta / full）"),
+                        };
+                    }
+                    "--capacity" => {
+                        let v = take_flag_value(args, &mut i, "capture replay", "--capacity")?;
+                        let cap_val = v.parse::<usize>().context("无效的 --capacity 整数")?;
+                        if cap_val == 0 {
+                            bail!("`--capacity` 必须 >= 1");
+                        }
+                        trace_capacity_override = Some(cap_val);
+                    }
+                    "--to-rtape" => {
+                        let v = take_flag_value(args, &mut i, "capture replay", "--to-rtape")?;
+                        rtape_out = Some(PathBuf::from(v));
+                    }
+                    "--max-insns" => {
+                        let v = take_flag_value(args, &mut i, "capture replay", "--max-insns")?;
+                        max_insns = v.parse::<usize>().context("无效的 --max-insns 整数")?;
+                    }
+                    "--json" => {
+                        json_out = true;
+                        i += 1;
+                    }
+                    "-h" | "--help" => {
+                        eprintln!("{usage}");
+                        return Ok(());
+                    }
+                    other if other.starts_with('-') => {
+                        bail!("capture replay 未知参数: {other}");
+                    }
+                    other => {
+                        if path.is_some() {
+                            bail!("capture replay 多余参数: {other}");
+                        }
+                        path = Some(PathBuf::from(other));
+                        i += 1;
+                    }
+                }
+            }
+            let path = path.ok_or_else(|| anyhow::anyhow!("{usage}"))?;
+            if rtape_out.is_some() && !mode.is_deterministic() {
+                bail!(
+                    "`--to-rtape` 仅支持 `--mode deterministic`（当前为 {mode:?}；Hybrid/WhatIf 模式下无法保证完全离线确定性时间旅行回放）"
+                );
+            }
+
+            let mut emu = runidbg_arm64_emu_tracer::AndroidEmulator::from_capture(
+                &path,
+                runidbg_arm64_emu_tracer::CaptureLoadOptions {
+                    mode,
+                    policy: None,
+                    package_name: None,
+                },
+            )?;
+            if verify
+                && emu
+                    .capture_archive()
+                    .is_none_or(|a| a.exit_cpu.is_none())
+            {
+                bail!("--verify 指定但该 .rcap 未包含真机出口态（CaptureExitState），无法执行 bit-exact 校验");
+            }
+            if trace_out.is_some() {
+                let est = emu
+                    .capture_archive()
+                    .and_then(|a| a.exit_cpu.as_ref().map(|e| e.insn_count as usize))
+                    .unwrap_or(0)
+                    .saturating_add(4096);
+                let cap = trace_capacity_override
+                    .unwrap_or_else(|| est.clamp(262_144, 16_000_000));
+                emu.set_tracer(BinaryTracer::new_in_memory_with_level(cap, trace_level))?;
+            }
+            if rtape_out.is_some() {
+                emu.start_time_travel_record(runidbg_arm64_emu_tracer::RecordConfig {
+                    keyframe_interval: 50_000,
+                    max_insns: max_insns as u64,
+                    capture_jni: false,
+                })?;
+            }
+            let res = emu.resume_captured(runidbg_arm64_emu_tracer::CaptureResumeOptions {
+                max_instructions: max_insns,
+                verify_exit: verify,
+            })?;
+
+            if let Some(ref out_rtrace) = trace_out {
+                let (modules, base_addr) = emu
+                    .capture_archive()
+                    .map(|a| {
+                        let mods: Vec<runidbg_arm64_emu_tracer::tracer::TraceModuleInfo> = a
+                            .modules
+                            .iter()
+                            .map(|m| runidbg_arm64_emu_tracer::tracer::TraceModuleInfo {
+                                name: m.name.clone(),
+                                base: m.base,
+                                size: m.end.saturating_sub(m.base),
+                            })
+                            .collect();
+                        let base = a
+                            .modules
+                            .iter()
+                            .find(|m| m.is_emulated)
+                            .or_else(|| a.modules.first())
+                            .map(|m| m.base)
+                            .unwrap_or(0);
+                        (mods, base)
+                    })
+                    .unwrap_or_default();
+                let opts = runidbg_arm64_emu_tracer::tracer::TraceArchivePackOptions {
+                    base_addr,
+                    modules,
+                    note: Some(format!("desktop capture replay mode={}", mode.as_str())),
+                    compression_level: 6,
+                };
+                let (bytes, _) = emu.tracer().to_rtrace_bytes(&opts)?;
+                let tstats = &emu.tracer().stats;
+                if tstats.dropped_insns > 0 || tstats.dropped_ext > 0 {
+                    eprintln!(
+                        "WARN: .rtrace 达到容量上限被截断（recorded={}, dropped_insns={}, dropped_ext={}），可通过 --capacity 提高上限",
+                        tstats.recorded_insns, tstats.dropped_insns, tstats.dropped_ext
+                    );
+                }
+                fs::write(out_rtrace, bytes)?;
+            }
+            if let Some(ref out_rtape) = rtape_out {
+                let _ = emu.stop_time_travel_record(out_rtape)?;
+            }
+
+            if verify && res.verify.is_none() {
+                bail!("--verify 指定但该 .rcap 未包含真机出口态（CaptureExitState），无法执行 bit-exact 校验");
+            }
+
+            if json_out {
+                let verify_json = match &res.verify {
+                    Some(v) => {
+                        let mm: Vec<String> = v.mismatches.iter().map(|m| json_str(m)).collect();
+                        format!(
+                            "{{\"matched\":{},\"mismatches\":[{}]}}",
+                            v.matched,
+                            mm.join(",")
+                        )
+                    }
+                    None => "null".to_string(),
+                };
+                println!(
+                    "{{\"mode\":{},\"x0\":{},\"pc\":{},\"sp\":{},\"nzcv\":{},\"insns\":{},\"replayedEscapes\":{},\"hleEscapes\":{},\"jniVmEscapes\":{},\"jniFallbackEscapes\":{},\"svcReplayed\":{},\"svcVfs\":{},\"tbiAliases\":{},\"verify\":{}}}",
+                    json_str(mode.as_str()),
+                    json_str(&format!("0x{:x}", res.x0)),
+                    json_str(&format!("0x{:x}", res.pc)),
+                    json_str(&format!("0x{:x}", res.sp)),
+                    json_str(&format!("0x{:x}", res.nzcv)),
+                    res.stats.total_insns,
+                    res.stats.replayed_escapes,
+                    res.stats.hle_escapes,
+                    res.stats.jni_vm_escapes,
+                    res.stats.jni_fallback_escapes,
+                    res.stats.svc_replayed,
+                    res.stats.svc_vfs,
+                    res.stats.tbi_aliases_mapped,
+                    verify_json
+                );
+            } else {
+                println!(
+                    "REPLAY DONE | mode={} | X0=0x{:016x} | PC=0x{:016x} | SP=0x{:016x}",
+                    mode.as_str(),
+                    res.x0,
+                    res.pc,
+                    res.sp
+                );
+                println!(
+                    "  escapes: replayed={}, hle={}, jni_vm={}, jni_fallback={} | svc: replayed={}, vfs={} | tbi_aliases={}",
+                    res.stats.replayed_escapes,
+                    res.stats.hle_escapes,
+                    res.stats.jni_vm_escapes,
+                    res.stats.jni_fallback_escapes,
+                    res.stats.svc_replayed,
+                    res.stats.svc_vfs,
+                    res.stats.tbi_aliases_mapped
+                );
+                if let Some(ref v) = res.verify {
+                    if v.matched {
+                        println!("  VERIFY: PASS (all X0..X30, SP, NZCV, Q0..Q31 bit-exact!)");
+                    } else {
+                        println!("  VERIFY: FAIL ({} mismatches):", v.mismatches.len());
+                        for m in &v.mismatches {
+                            println!("    - {m}");
+                        }
+                        bail!("--verify 校验失败（存在 {} 处寄存器偏差）", v.mismatches.len());
+                    }
+                }
+            }
+            if let Some(ref v) = res.verify {
+                if !v.matched && json_out {
+                    bail!("--verify 校验失败（存在 {} 处寄存器偏差）", v.mismatches.len());
+                }
+            }
+            Ok(())
+        }
+        other => bail!("未知的 capture 子命令 `{other}`（支持 info / replay）"),
+    }
 }
 
 fn take_flag_value<'a>(
@@ -2702,6 +3052,7 @@ fn main() -> Result<()> {
         "mcp" => return mcp_command(&args[2..]),
         "debug" => return debug_gdb_command(&args[2..]),
         "tape" => return tape_command(&args[2..]),
+        "capture" => return capture_command(&args[2..]),
         "asm" => return asm_command(&args[2..]),
         "diff" => return diff_command(&args[2..]),
         "batch-diff" => return batch_diff_command(&args[2..]),

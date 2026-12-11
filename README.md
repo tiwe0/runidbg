@@ -45,7 +45,7 @@
 - **OLLVM / 字节码 VM 助手** — 自动识别 Dispatch Loop、4B/8B 跳转表、字节码 PC、Handler 分布与基址搬家差分（支持 `--seq-range` 窗口聚焦），配合在线 `watchRegfile` 与指令字解码。
 - **`.rtape` 磁带与时间旅行** — 4KB 稀疏脏页增量与四引擎跨后端接力（Hyper/Dynarmic 极速初始化 → Unicorn 精录），支持 100% 比特级离线重放与 GDB 反向观察点。
 - **QuickJS 脚本与内置多核 RPC** — 零配置 Frida 风格 Hook 与 `runidbg.d.ts`；开箱即用 `tokio + axum` 无锁多核 Worker 池（`1,141 QPS`）、热重载、`/metrics` 与暗黑 Web UI（含「字符串」「函数」交互侧边栏与机器码列切换）。
-- **内置 MCP AI 逆向闭环** — 原生 stdio / Streamable HTTP 双模式 **45 个工具**（含 `emu_set_time`/`emu_get_time`、`gui_get_context`/`gui_annotate`、`trace_strings`、`trace_funcs`、`emu_asm`、`trace_decompile`、`trace_mem` 与 `trace_diff` 污点联动）、`EnvDiag` 缺环境自动诊断与轻量 DEX 索引，无缝接入 Claude / Cursor / Codex。
+- **内置 MCP AI 逆向闭环** — 原生 stdio / Streamable HTTP 双模式 **49 个工具**（含 `.rcap` 真机快照回放与 What-If 改参工具 `capture_info`/`emu_load_capture`/`emu_resume_capture`/`emu_reset_capture`、`emu_set_time`/`emu_get_time`、`gui_get_context`/`gui_annotate`、`trace_strings`、`trace_funcs`、`emu_asm`、`trace_decompile`、`trace_mem` 与 `trace_diff` 污点联动）、`EnvDiag` 缺环境自动诊断与轻量 DEX 索引，无缝接入 Claude / Cursor / Codex。
 
 ---
 
@@ -82,7 +82,7 @@ runidbg-cli triage     ./traces/ --json                                         
 runidbg-cli pack       trace.idx --base 0x40000000 --out trace.rtrace               # 裁剪零填充并压缩为单文件 .rtrace
 runidbg-cli mem        trace.rtrace --addr 0x50006170 --len 576 --at 1820000        # 任意时刻内存快照重建
 runidbg-cli ui         session.rtape --open                                         # 暗黑 Web UI 时间旅行驾驶舱
-runidbg-cli mcp        --cwd .                                                      # 启动 MCP 服务端（45 工具）
+runidbg-cli mcp        --cwd .                                                      # 启动 MCP 服务端（49 工具）
 ```
 
 ---
@@ -177,7 +177,7 @@ flowchart LR
 | 文档 | 内容 |
 | :--- | :--- |
 | [**完整使用指南**](./docs/GUIDE.md) | 多后端选型与签名、`runidbg-zygisk` 真机混合 Trace、QuickJS API 字典、`good64` 汇编与 Inline Hook、Trace / 污点 / 切片伪 C / Diff / VM、`.rtape` 时间旅行与 GDB RSP |
-| [**AI Agent Skill**](./skills/runidbg/SKILL.md) | 面向 Antigravity / Claude / Cursor / Codex 的 `v0.7.0` 标准技能包（支持 `npx skills add tiwe0/runidbg`，含离线分析、JNI 对象/数组与纳秒时钟指南、VMP/密码学实战手册、Zygisk/Frida 真机录制与 45 个 MCP 工具） |
+| [**AI Agent Skill**](./skills/runidbg/SKILL.md) | 面向 Antigravity / Claude / Cursor / Codex 的 `v0.7.0` 标准技能包（支持 `npx skills add tiwe0/runidbg`，含离线分析、JNI 对象/数组与纳秒时钟指南、VMP/密码学实战手册、Zygisk/Frida 真机录制与 `.rcap` 回放/What-If、49 个 MCP 工具） |
 | [**GitHub Releases**](https://github.com/tiwe0/runidbg/releases) | 全平台桌面预编译二进制、`runidbg-zygisk` 刷入包与 `SHA256SUMS.txt` |
 
 ---

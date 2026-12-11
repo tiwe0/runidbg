@@ -119,15 +119,17 @@ runidbg-cli asm "paciasp; ubfx x0, x1, #4, #8; autiasp; ret" --pc 0x40001000
 runidbg-cli export-ida run.rtrace --out ida_cov.py
 runidbg-cli export-bn  run.rtrace --out bn_cov.py
 
-# Embedded interactive Web UI, native macOS Trace Inspector, & GDB RSP server
+# Embedded interactive Web UI, native macOS Trace Inspector, .rcap Replay & GDB RSP server
 runidbg-cli ui run.rtrace --listen 127.0.0.1:8088 --open
 ./scripts/build-macos-gui.sh release && open dist/RunidbgInspector.app --args run.rtrace
 runidbg-cli debug --tape sign_tt.rtape --checkpoint after_init --listen 127.0.0.1:1234
+runidbg-cli capture info sign_hit0.rcap [--json]
+runidbg-cli capture replay sign_hit0.rcap --mode deterministic --verify --trace sign.rtrace --level full --to-rtape sign_tt.rtape
 ```
 
 ---
 
-## 6. MCP Server (45 Tools for Direct AI Agent Control)
+## 6. MCP Server (49 Tools for Direct AI Agent Control)
 
 Start via stdio or Streamable HTTP:
 ```bash
@@ -138,6 +140,7 @@ Tool groups:
 - **Lifecycle & Execution**: `emu_create`, `emu_load`, `emu_jni_onload`, `emu_exports`, `emu_call`, `emu_eval_js`
 - **Virtual Clock & macOS GUI Co-Pilot**: `emu_set_time`, `emu_get_time`, `gui_get_context`, `gui_annotate`
 - **DEX & JNI**: `emu_load_dex`, `emu_dex_class_info`, `emu_jni_set_field`, `emu_jni_call_native`
+- **On-Device `.rcap` Replay & What-If**: `capture_info`, `emu_load_capture`, `emu_resume_capture`, `emu_reset_capture`
 - **Inspection & Assembler**: `emu_regs`, `emu_mem_read`, `emu_mem_scan`, `emu_disasm`, `emu_asm`
 - **Offline Trace Analysis**: `emu_trace_call`, `trace_inspect`, `trace_strings`, `trace_funcs`, `trace_calltree`, `trace_crypto_scan`, `trace_taint`, `trace_decompile`, `trace_mem`, `trace_query`, `trace_diff`, `trace_vm_analyze`, `emu_hook_capture`
 - **`.rtape` & Time-Travel**: `emu_save_tape`, `emu_load_tape`, `emu_seek_tape`, `tape_info`, `tt_record_start`, `tt_record_stop`, `tt_open`, `tt_seek`, `tt_reverse_watch`, `tt_mem_read`, `tt_close`

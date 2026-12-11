@@ -77,8 +77,9 @@ When init, telemetry, and signing all share one JNI dispatcher (e.g., `+0x120be0
 }
 ```
 
-### Key Filter & Safety Fields (v0.6.1)
-- `mode`: `"trace"` (default) or `"probe"` (logs `[PROBE]` `tid`/`LR`/`X0..X3` + safe ASCII preview with zero emulation overhead and without consuming trace `max_hits`).
+### Key Filter & Safety Fields (v0.6.1+)
+- `mode`: `"trace"` (default), `"probe"` (logs `[PROBE]` `tid`/`LR`/`X0..X3` + safe ASCII preview with zero emulation overhead and without consuming trace `max_hits`), or `"capture"` (Unicorn-only `.rcap` on-device snapshot & Escape/SVC capture skipping `.rtrace` overhead).
+- `capture_replay` (default `false`): emit a companion `.rcap` desktop-replayable snapshot alongside `.rtrace` in Unicorn mode (captures pre-first-touch 4 KiB pristine pages, TBI aliases, `JNIEnv*` vtable slots, and MTE-safe `pipe2` pre/post Escape & SVC memory diffs; hot-switchable via `capture <pat>` or `capture_trace <pat>`).
 - `filter`: pre-emulation register condition (`w2 != 0x04000001`, `x0 == 0x1`, etc.).
 - `unique_reg`: deduplicate hits per unique register value (`"w2"`).
 - `mem_filter` / `str_filter` (`str_reg` + `str_contains`): seccomp-safe (`pipe2` kernel copy on Android 8–15, zero `SIGSYS`/`SIGSEGV`, MTE/TBI-safe) memory/string trigger filters up to 2048B.

@@ -86,6 +86,39 @@ fn with_unicorn_only<R>(
     (f.take().unwrap())(uc)
 }
 
+fn js_bigint_to_i64_strict<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Result<i64> {
+    let str_fn = ctx
+        .globals()
+        .get::<_, Function>("String")
+        .map_err(|_| throw_err(ctx, "无法解析 BigInt"))?;
+    let s: String = str_fn
+        .call((v.clone(),))
+        .map_err(|_| throw_err(ctx, "无法序列化 BigInt"))?;
+    if let Ok(i) = s.parse::<i64>() {
+        return Ok(i);
+    }
+    if let Ok(u) = s.parse::<u64>() {
+        return Ok(u as i64);
+    }
+    Err(throw_err(ctx, "BigInt 数值超出 64 位整数范围"))
+}
+
+fn u64_to_js_safe_or_bigint<'js>(ctx: &Ctx<'js>, v: u64) -> rquickjs::Result<Value<'js>> {
+    if v > 9_007_199_254_740_991 {
+        Ok(BigInt::from_u64(ctx.clone(), v)?.into_value())
+    } else {
+        Ok(Value::new_number(ctx.clone(), v as f64))
+    }
+}
+
+fn i64_to_js_safe_or_bigint<'js>(ctx: &Ctx<'js>, v: i64) -> rquickjs::Result<Value<'js>> {
+    if v.unsigned_abs() > 9_007_199_254_740_991 {
+        Ok(BigInt::from_i64(ctx.clone(), v)?.into_value())
+    } else {
+        Ok(Value::new_number(ctx.clone(), v as f64))
+    }
+}
+
 fn throw_err(ctx: &Ctx<'_>, msg: impl std::fmt::Display) -> JsError {
     Exception::throw_message(ctx, &msg.to_string())
 }
@@ -507,8 +540,8 @@ fn js_field_val_to_jvalue<'js>(
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
                     let elem: Value<'js> = arr.get(i)?;
-                    let v = if let Some(bi) = elem.as_big_int() {
-                        bi.clone().to_i64().unwrap_or(0)
+                    let v = if elem.as_big_int().is_some() {
+                        js_bigint_to_i64_strict(ctx, &elem)?
                     } else {
                         elem.as_number().unwrap_or(0.0) as i64
                     };
@@ -570,14 +603,30 @@ fn js_field_val_to_jvalue<'js>(
                         };
                         fresh_elems.push(er);
                         refs.push(er);
-                    } else if let Some(bi) = elem.as_big_int() {
-                        refs.push(JObjectRef(bi.clone().to_i64().unwrap_or(0) as u64));
+                    } else if elem.as_big_int().is_some() {
+                        match js_addr_to_u64_strict(ctx, &elem) {
+                            Ok(u) => refs.push(JObjectRef(u)),
+                            Err(e) => {
+                                for er in fresh_elems {
+                                    objects.delete_local(er);
+                                }
+                                return Err(e);
+                            }
+                        }
                     } else if let Some(n) = elem.as_number() {
-                        refs.push(JObjectRef(if n.is_finite() && n >= 0.0 {
-                            n as u64
+                        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+                            refs.push(JObjectRef::NULL);
+                        } else if n > 9_007_199_254_740_991.0 {
+                            for er in fresh_elems {
+                                objects.delete_local(er);
+                            }
+                            return Err(throw_err(
+                                ctx,
+                                format!("数组签名 {sig_str} 的第 {i} 个元素句柄超过 2^53-1，请改用 BigInt (0x...n)"),
+                            ));
                         } else {
-                            0
-                        }));
+                            refs.push(JObjectRef(n as u64));
+                        }
                     } else {
                         for er in fresh_elems {
                             objects.delete_local(er);
@@ -602,11 +651,19 @@ fn js_field_val_to_jvalue<'js>(
             }
         };
         Ok((JValue::Object(r), true))
-    } else if let Some(bi) = val.as_big_int() {
-        let raw = bi.clone().to_i64().unwrap_or(0);
+    } else if val.as_big_int().is_some() {
         if sig_str.starts_with('L') || sig_str.starts_with('[') {
-            Ok((JValue::Object(JObjectRef(raw as u64)), false))
+            let u = js_addr_to_u64_strict(ctx, &val)?;
+            Ok((JValue::Object(JObjectRef(u)), false))
         } else {
+            if sig_str.is_empty() {
+                if let Ok(u) = js_addr_to_u64_strict(ctx, &val) {
+                    if u != 0 && objects.get(JObjectRef(u)).is_some() {
+                        return Ok((JValue::Object(JObjectRef(u)), false));
+                    }
+                }
+            }
+            let raw = js_bigint_to_i64_strict(ctx, &val)?;
             Ok((JValue::Long(raw), false))
         }
     } else if let Some(n) = val.as_number() {
@@ -620,11 +677,16 @@ fn js_field_val_to_jvalue<'js>(
             "F" => JValue::Float(n as f32),
             "D" => JValue::Double(n),
             s if s.starts_with('L') || s.starts_with('[') => {
-                JValue::Object(JObjectRef(if n.is_finite() && n >= 0.0 {
-                    n as u64
+                if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+                    JValue::Object(JObjectRef::NULL)
+                } else if n > 9_007_199_254_740_991.0 {
+                    return Err(throw_err(
+                        ctx,
+                        "对象句柄超过 JS Number 安全整数上限 (2^53 - 1)，请改用 BigInt (0x...n)",
+                    ));
                 } else {
-                    0
-                }))
+                    JValue::Object(JObjectRef(n as u64))
+                }
             }
             _ => {
                 if n.is_finite() && n > 0.0 && n.fract() == 0.0 {
@@ -663,14 +725,14 @@ fn jvalue_opt_to_js<'js>(ctx: &Ctx<'js>, stored: Option<JValue>) -> rquickjs::Re
         Some(JValue::Char(v)) => Ok(Value::new_int(ctx.clone(), i32::from(v))),
         Some(JValue::Short(v)) => Ok(Value::new_int(ctx.clone(), i32::from(v))),
         Some(JValue::Int(v)) => Ok(Value::new_int(ctx.clone(), v)),
-        Some(JValue::Long(v)) => Ok(Value::new_number(ctx.clone(), v as f64)),
+        Some(JValue::Long(v)) => i64_to_js_safe_or_bigint(ctx, v),
         Some(JValue::Float(v)) => Ok(Value::new_float(ctx.clone(), f64::from(v))),
         Some(JValue::Double(v)) => Ok(Value::new_float(ctx.clone(), v)),
         Some(JValue::Object(r)) => {
             if r.is_null() {
                 Ok(Value::new_null(ctx.clone()))
             } else {
-                Ok(Value::new_number(ctx.clone(), r.0 as f64))
+                u64_to_js_safe_or_bigint(ctx, r.0)
             }
         }
     }
@@ -704,6 +766,11 @@ fn jni_trace_event_to_js<'js>(
     obj.set("op", ev.op.as_str())?;
     obj.set("className", ev.class_name.as_str())?;
     obj.set("targetRef", ev.target_ref as f64)?;
+    obj.set(
+        "targetRefBigInt",
+        BigInt::from_u64(ctx.clone(), ev.target_ref)?,
+    )?;
+    obj.set("targetRefHex", format!("0x{:x}", ev.target_ref))?;
     obj.set("member", ev.member.as_str())?;
     obj.set("sig", ev.sig.as_str())?;
     let args = Array::new(ctx.clone())?;
@@ -749,21 +816,63 @@ fn dex_value_to_js<'js>(
     }
 }
 
-fn js_val_to_u64(ctx: &Ctx<'_>, v: &Value<'_>) -> rquickjs::Result<u64> {
-    if let Some(i) = v.as_int() {
-        Ok(i as i64 as u64)
-    } else if let Some(n) = v.as_number() {
-        Ok(n as i64 as u64)
-    } else if let Some(bi) = v.as_big_int() {
-        bi.clone()
-            .to_i64()
-            .map(|x| x as u64)
-            .map_err(|e| throw_err(ctx, format!("BigInt 转换 u64 失败: {e}")))
-    } else if let Some(b) = v.as_bool() {
-        Ok(u64::from(b))
-    } else {
-        Err(throw_err(ctx, "期望 number 或 bigint"))
+fn js_val_to_u64<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Result<u64> {
+    if v.as_big_int().is_some() {
+        let str_fn = ctx
+            .globals()
+            .get::<_, Function>("String")
+            .map_err(|_| throw_err(ctx, "无法解析 BigInt"))?;
+        let s: String = str_fn
+            .call((v.clone(),))
+            .map_err(|_| throw_err(ctx, "无法序列化 BigInt"))?;
+        if s.starts_with('-') {
+            return s
+                .parse::<i64>()
+                .map(|x| x as u64)
+                .map_err(|_| throw_err(ctx, "BigInt 负数超出 i64 范围"));
+        }
+        return s
+            .parse::<u64>()
+            .map_err(|_| throw_err(ctx, "BigInt 数值超出 u64 范围"));
     }
+    if let Some(i) = v.as_int() {
+        return Ok(i as i64 as u64);
+    }
+    if let Some(n) = v.as_number() {
+        if !n.is_finite() || n.fract() != 0.0 {
+            return Err(throw_err(ctx, "数值必须为有限整数"));
+        }
+        if n.abs() > 9_007_199_254_740_991.0 {
+            return Err(throw_err(
+                ctx,
+                "数值超过 JS Number 安全整数上限 (±(2^53 - 1))，会丢失低位精度；请改用 BigInt (0x...n) 或十六进制字符串 (\"0x...\")",
+            ));
+        }
+        return Ok((n as i64) as u64);
+    }
+    if let Some(b) = v.as_bool() {
+        return Ok(u64::from(b));
+    }
+    if let Some(s) = v.as_string().and_then(|js| js.to_string().ok()) {
+        let t = s.trim();
+        if let Some(rest) = t.strip_prefix("-0x").or_else(|| t.strip_prefix("-0X")) {
+            if let Ok(mag) = u64::from_str_radix(rest, 16) {
+                return Ok(mag.wrapping_neg());
+            }
+        } else if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            if let Ok(val) = u64::from_str_radix(hex, 16) {
+                return Ok(val);
+            }
+        } else if t.starts_with('-') {
+            if let Ok(val) = t.parse::<i64>() {
+                return Ok(val as u64);
+            }
+        } else if let Ok(val) = t.parse::<u64>() {
+            return Ok(val);
+        }
+        return Err(throw_err(ctx, format!("无效的整数字符串: {s}")));
+    }
+    Err(throw_err(ctx, "期望 number、bigint 或 0x 十六进制字符串"))
 }
 
 #[derive(Clone)]
@@ -1086,12 +1195,16 @@ pub(super) fn register_native_bridge<'js>(
             "modCallSymbol",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>,
+                move |ctx: Ctx<'js>,
                       emu_id: usize,
                       mod_id: usize,
                       sym: String,
-                      raw_args: Vec<f64>|
+                      raw_args: Vec<Value<'js>>|
                       -> rquickjs::Result<f64> {
+                    let args_u64: Vec<u64> = raw_args
+                        .iter()
+                        .map(|v| js_val_to_u64(&ctx, v))
+                        .collect::<rquickjs::Result<Vec<_>>>()?;
                     let _guard = JsCtxGuard::enter(&ctx);
                     let mut h = host.try_borrow_mut().map_err(|_| {
         throw_err(
@@ -1109,7 +1222,6 @@ pub(super) fn register_native_bridge<'js>(
                         .get(mod_id)
                         .and_then(|m| m.clone())
                         .ok_or_else(|| throw_err(&ctx, "无效或已随磁带倒带失效的 modId"))?;
-                    let args_u64: Vec<u64> = raw_args.into_iter().map(|v| v as u64).collect();
                     let _ret = entry
                         .emu
                         .call_symbol(&module, &sym, &args_u64)
@@ -1136,11 +1248,16 @@ pub(super) fn register_native_bridge<'js>(
             "emuCallAddr",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>,
+                move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      addr: f64,
-                      raw_args: Vec<f64>|
+                      addr_val: Value<'js>,
+                      raw_args: Vec<Value<'js>>|
                       -> rquickjs::Result<f64> {
+                    let addr = js_addr_to_u64_strict(&ctx, &addr_val)?;
+                    let args_u64: Vec<u64> = raw_args
+                        .iter()
+                        .map(|v| js_val_to_u64(&ctx, v))
+                        .collect::<rquickjs::Result<Vec<_>>>()?;
                     let _guard = JsCtxGuard::enter(&ctx);
                     let mut h = host.try_borrow_mut().map_err(|_| {
         throw_err(
@@ -1152,10 +1269,9 @@ pub(super) fn register_native_bridge<'js>(
                         .emus
                         .get_mut(emu_id)
                         .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    let args_u64: Vec<u64> = raw_args.into_iter().map(|v| v as u64).collect();
                     let _ret = entry
                         .emu
-                        .call_address(addr as u64, &args_u64)
+                        .call_address(addr, &args_u64)
                         .map_err(|e| throw_err(&ctx, e))?;
                     if let Some(uc) = entry.emu.try_uc_mut() {
                         let nh = Rc::clone(&entry.native_hooks);
@@ -1339,13 +1455,23 @@ pub(super) fn register_native_bridge<'js>(
             "jniCallNative",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>,
+                move |ctx: Ctx<'js>,
                       emu_id: usize,
                       cls: String,
                       method: String,
-                      raw_args: Vec<f64>,
-                      this_obj: f64|
+                      raw_args: Vec<Value<'js>>,
+                      this_obj: Value<'js>|
                       -> rquickjs::Result<f64> {
+                    let args_u64: Vec<u64> = raw_args
+                        .iter()
+                        .map(|v| js_val_to_u64(&ctx, v))
+                        .collect::<rquickjs::Result<Vec<_>>>()?;
+                    let this_u64 = js_addr_to_u64_strict(&ctx, &this_obj)?;
+                    let this_ref = if this_u64 != 0 {
+                        Some(JObjectRef(this_u64))
+                    } else {
+                        None
+                    };
                     let _guard = JsCtxGuard::enter(&ctx);
                     let mut h = host.try_borrow_mut().map_err(|_| {
         throw_err(
@@ -1357,12 +1483,6 @@ pub(super) fn register_native_bridge<'js>(
                         .emus
                         .get_mut(emu_id)
                         .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    let args_u64: Vec<u64> = raw_args.into_iter().map(|v| v as u64).collect();
-                    let this_ref = if this_obj > 0.0 {
-                        Some(JObjectRef(this_obj as u64))
-                    } else {
-                        None
-                    };
                     let _ret = entry
                         .emu
                         .call_registered_native_with_this(&cls, &method, this_ref, &args_u64)
@@ -1533,8 +1653,8 @@ pub(super) fn register_native_bridge<'js>(
                             let mut v = Vec::with_capacity(arr.len());
                             for i in 0..arr.len() {
                                 let item = arr.get::<Value<'js>>(i)?;
-                                let n = if let Some(bi) = item.as_big_int() {
-                                    bi.clone().to_i64().unwrap_or(0)
+                                let n = if item.as_big_int().is_some() {
+                                    js_bigint_to_i64_strict(&ctx, &item)?
                                 } else {
                                     item.as_number().unwrap_or(0.0) as i64
                                 };
@@ -1648,8 +1768,8 @@ pub(super) fn register_native_bridge<'js>(
             "jniGetString",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, r: f64| -> rquickjs::Result<Option<String>> {
-                    let jref = JObjectRef(r as u64);
+                move |ctx: Ctx<'js>, emu_id: usize, r: Value<'js>| -> rquickjs::Result<Option<String>> {
+                    let jref = JObjectRef(js_addr_to_u64_strict(&ctx, &r)?);
                     if let Some(res) =
                         with_active_objects(|objs| objs.get_string(jref).map(str::to_string))
                     {
@@ -1742,11 +1862,11 @@ pub(super) fn register_native_bridge<'js>(
             "jniGetStringArray",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>,
+                move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      r: f64|
+                      r: Value<'js>|
                       -> rquickjs::Result<Option<Vec<Option<String>>>> {
-                    let jref = JObjectRef(r as u64);
+                    let jref = JObjectRef(js_addr_to_u64_strict(&ctx, &r)?);
                     let read = |objs: &crate::jni::ObjectTable| match objs.get(jref) {
                         Some(JObject::ObjectArray(elems)) => Some(
                             elems
@@ -1777,8 +1897,11 @@ pub(super) fn register_native_bridge<'js>(
             "jniNewObjectArray",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, refs: Vec<f64>| -> rquickjs::Result<f64> {
-                    let jrefs: Vec<JObjectRef> = refs.into_iter().map(|v| JObjectRef(v as u64)).collect();
+                move |ctx: Ctx<'js>, emu_id: usize, refs: Vec<Value<'js>>| -> rquickjs::Result<f64> {
+                    let jrefs: Vec<JObjectRef> = refs
+                        .iter()
+                        .map(|v| js_addr_to_u64_strict(&ctx, v).map(JObjectRef))
+                        .collect::<rquickjs::Result<Vec<_>>>()?;
                     if let Some(r) =
                         with_active_objects(|objs| objs.add_local(JObject::ObjectArray(jrefs.clone())))
                     {
@@ -1805,30 +1928,41 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
-    // jniGetObjectArray(emuId, ref) -> number[] | null
+    // jniGetObjectArray(emuId, ref) -> (number | bigint)[] | null
     {
         let host = Rc::clone(host);
         native.set(
             "jniGetObjectArray",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, r: f64| -> rquickjs::Result<Option<Vec<f64>>> {
-                    let jref = JObjectRef(r as u64);
+                move |ctx: Ctx<'js>, emu_id: usize, r: Value<'js>| -> rquickjs::Result<Option<Array<'js>>> {
+                    let jref = JObjectRef(js_addr_to_u64_strict(&ctx, &r)?);
                     let read = |objs: &crate::jni::ObjectTable| match objs.get(jref) {
                         Some(JObject::ObjectArray(elems)) => {
-                            Some(elems.iter().map(|e| e.0 as f64).collect::<Vec<_>>())
+                            Some(elems.iter().map(|e| e.0).collect::<Vec<_>>())
                         }
                         _ => None,
                     };
-                    if let Some(res) = with_active_objects(|objs| read(objs)) {
-                        return Ok(res);
+                    let raw_refs = if let Some(res) = with_active_objects(|objs| read(objs)) {
+                        res
+                    } else {
+                        let h = host.borrow();
+                        let entry = h
+                            .emus
+                            .get(emu_id)
+                            .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        read(&entry.emu.jni().objects)
+                    };
+                    match raw_refs {
+                        Some(list) => {
+                            let arr = Array::new(ctx.clone())?;
+                            for (i, v) in list.into_iter().enumerate() {
+                                arr.set(i, u64_to_js_safe_or_bigint(&ctx, v)?)?;
+                            }
+                            Ok(Some(arr))
+                        }
+                        None => Ok(None),
                     }
-                    let h = host.borrow();
-                    let entry = h
-                        .emus
-                        .get(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    Ok(read(&entry.emu.jni().objects))
                 },
             )?,
         )?;
@@ -1843,9 +1977,9 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      r: f64|
+                      r: Value<'js>|
                       -> rquickjs::Result<Option<TypedArray<'js, u8>>> {
-                    let jref = JObjectRef(r as u64);
+                    let jref = JObjectRef(js_addr_to_u64_strict(&ctx, &r)?);
                     let bytes = if let Some(res) =
                         with_active_objects(|objs| objs.get_bytes(jref).map(|b| b.to_vec()))
                     {
@@ -1878,9 +2012,9 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      r: f64|
+                      r: Value<'js>|
                       -> rquickjs::Result<Option<TypedArray<'js, u16>>> {
-                    let jref = JObjectRef(r as u64);
+                    let jref = JObjectRef(js_addr_to_u64_strict(&ctx, &r)?);
                     let chars = if let Some(res) =
                         with_active_objects(|objs| objs.get_chars(jref).map(|c| c.to_vec()))
                     {
@@ -1913,9 +2047,9 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      r: f64|
+                      r: Value<'js>|
                       -> rquickjs::Result<Option<TypedArray<'js, i32>>> {
-                    let jref = JObjectRef(r as u64);
+                    let jref = JObjectRef(js_addr_to_u64_strict(&ctx, &r)?);
                     let ints = if let Some(res) =
                         with_active_objects(|objs| objs.get_ints(jref).map(|v| v.to_vec()))
                     {
@@ -1948,9 +2082,9 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      r: f64|
+                      r: Value<'js>|
                       -> rquickjs::Result<Option<TypedArray<'js, i64>>> {
-                    let jref = JObjectRef(r as u64);
+                    let jref = JObjectRef(js_addr_to_u64_strict(&ctx, &r)?);
                     let longs = if let Some(res) =
                         with_active_objects(|objs| objs.get_longs(jref).map(|v| v.to_vec()))
                     {
@@ -1983,12 +2117,12 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      obj_ref: f64,
+                      obj_ref: Value<'js>,
                       field_name: String,
                       val: Value<'js>,
                       sig: Option<String>|
                       -> rquickjs::Result<()> {
-                    let jref = JObjectRef(obj_ref as u64);
+                    let jref = JObjectRef(js_addr_to_u64_strict(&ctx, &obj_ref)?);
                     let sig_str = sig.as_deref().unwrap_or("");
                     let mut val_opt = Some(val);
                     let apply_field = |objs: &mut crate::jni::ObjectTable,
@@ -2040,10 +2174,10 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      obj_ref: f64,
+                      obj_ref: Value<'js>,
                       field_name: String|
                       -> rquickjs::Result<Value<'js>> {
-                    let jref = JObjectRef(obj_ref as u64);
+                    let jref = JObjectRef(js_addr_to_u64_strict(&ctx, &obj_ref)?);
                     let stored = if let Some(res) = with_active_objects(|objs| {
                         if let Some(JObject::Custom { fields, .. }) = objs.get(jref) {
                             fields.get(&field_name).copied()
@@ -2149,8 +2283,8 @@ pub(super) fn register_native_bridge<'js>(
             "jniDescribeField",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, emu_id: usize, fid: f64| -> rquickjs::Result<Value<'js>> {
-                    let fid_u64 = fid as u64;
+                move |ctx: Ctx<'js>, emu_id: usize, fid: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                    let fid_u64 = js_addr_to_u64_strict(&ctx, &fid)?;
                     let info = with_uc(&ctx, &host, emu_id, |uc| {
                         Ok(uc.get_data().jni.describe_field(fid_u64).cloned())
                     })?;
@@ -2209,8 +2343,8 @@ pub(super) fn register_native_bridge<'js>(
             "jniDescribeMethod",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, emu_id: usize, mid: f64| -> rquickjs::Result<Value<'js>> {
-                    let mid_u64 = mid as u64;
+                move |ctx: Ctx<'js>, emu_id: usize, mid: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                    let mid_u64 = js_addr_to_u64_strict(&ctx, &mid)?;
                     let info = with_uc(&ctx, &host, emu_id, |uc| {
                         Ok(uc.get_data().jni.describe_method(mid_u64).cloned())
                     })?;
@@ -2262,15 +2396,15 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
-    // jniDescribeObject(emuId, objRef) -> { ref, className, kind } | null
+    // jniDescribeObject(emuId, objRef) -> { ref, refBigInt, refHex, className, kind } | null
     {
         let host = Rc::clone(host);
         native.set(
             "jniDescribeObject",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, emu_id: usize, obj_ref: f64| -> rquickjs::Result<Value<'js>> {
-                    let r = JObjectRef(obj_ref as u64);
+                move |ctx: Ctx<'js>, emu_id: usize, obj_ref: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                    let r = JObjectRef(js_addr_to_u64_strict(&ctx, &obj_ref)?);
                     let info = if let Some(res) = with_active_objects(|objs| {
                         objs.get(r).map(|o| {
                             (
@@ -2292,6 +2426,8 @@ pub(super) fn register_native_bridge<'js>(
                     };
                     let obj = Object::new(ctx.clone())?;
                     obj.set("ref", r.0 as f64)?;
+                    obj.set("refBigInt", BigInt::from_u64(ctx.clone(), r.0)?)?;
+                    obj.set("refHex", format!("0x{:x}", r.0))?;
                     obj.set("className", class_name)?;
                     obj.set("kind", kind)?;
                     Ok(obj.into_value())
@@ -2671,10 +2807,11 @@ pub(super) fn register_native_bridge<'js>(
             "jniPopLocalFrame",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, keep_ref: f64| -> rquickjs::Result<usize> {
+                move |ctx: Ctx<'js>, emu_id: usize, keep_ref: Value<'js>| -> rquickjs::Result<usize> {
+                    let keep = js_addr_to_u64_strict(&ctx, &keep_ref)?;
                     with_uc(&ctx, &host, emu_id, |uc| {
                         let d = uc.get_data_mut();
-                        Ok(d.jni.pop_local_frame(&mut d.mem, JObjectRef(keep_ref as u64)))
+                        Ok(d.jni.pop_local_frame(&mut d.mem, JObjectRef(keep)))
                     })
                 },
             )?,
@@ -2836,9 +2973,10 @@ pub(super) fn register_native_bridge<'js>(
             "memFree",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, addr: f64| -> rquickjs::Result<bool> {
+                move |ctx: Ctx<'js>, emu_id: usize, addr: Value<'js>| -> rquickjs::Result<bool> {
+                    let a = js_addr_to_u64_strict(&ctx, &addr)?;
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        Ok(uc.get_data_mut().mem.hle_free(addr as u64))
+                        Ok(uc.get_data_mut().mem.hle_free(a))
                     })
                 },
             )?,
@@ -2894,13 +3032,14 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      addr: f64,
+                      addr_val: Value<'js>,
                       bytes: TypedArray<'js, u8>|
                       -> rquickjs::Result<()> {
+                    let addr = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     let slice = bytes.as_bytes().unwrap_or(&[]);
                     with_uc(&ctx, &host, emu_id, |uc| {
                         if !slice.is_empty() {
-                            uc.mem_write(addr as u64, slice)
+                            uc.mem_write(addr, slice)
                                 .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
                         }
                         Ok(())
@@ -2916,13 +3055,14 @@ pub(super) fn register_native_bridge<'js>(
             "memReadCString",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>,
+                move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      addr: f64,
+                      addr_val: Value<'js>,
                       max_len: usize|
                       -> rquickjs::Result<String> {
+                    let addr = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        Ok(read_guest_cstr(uc, addr as u64, max_len))
+                        Ok(read_guest_cstr(uc, addr, max_len))
                     })
                 },
             )?,
@@ -2935,15 +3075,16 @@ pub(super) fn register_native_bridge<'js>(
             "memWriteCString",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>,
+                move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      addr: f64,
+                      addr_val: Value<'js>,
                       s: String|
                       -> rquickjs::Result<usize> {
+                    let addr = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     let mut bytes = s.into_bytes();
                     bytes.push(0);
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        uc.mem_write(addr as u64, &bytes)
+                        uc.mem_write(addr, &bytes)
                             .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
                         Ok(bytes.len())
                     })
@@ -3048,10 +3189,11 @@ pub(super) fn register_native_bridge<'js>(
             "memReadU32",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, addr: f64| -> rquickjs::Result<f64> {
+                move |ctx: Ctx<'js>, emu_id: usize, addr_val: Value<'js>| -> rquickjs::Result<f64> {
+                    let addr = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     with_uc(&ctx, &host, emu_id, |uc| {
                         let mut b = [0u8; 4];
-                        uc.mem_read(addr as u64, &mut b)
+                        uc.mem_read(addr, &mut b)
                             .map_err(|e| throw_err(&ctx, format!("mem_read 失败: {e:?}")))?;
                         Ok(f64::from(u32::from_le_bytes(b)))
                     })
@@ -3066,10 +3208,11 @@ pub(super) fn register_native_bridge<'js>(
             "memWriteU32",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, addr: f64, v: f64| -> rquickjs::Result<()> {
+                move |ctx: Ctx<'js>, emu_id: usize, addr_val: Value<'js>, v: f64| -> rquickjs::Result<()> {
+                    let addr = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     let raw = (v as i64) as u32;
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        uc.mem_write(addr as u64, &raw.to_le_bytes())
+                        uc.mem_write(addr, &raw.to_le_bytes())
                             .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
                         Ok(())
                     })
@@ -3084,10 +3227,11 @@ pub(super) fn register_native_bridge<'js>(
             "memReadU64",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, emu_id: usize, addr: f64| -> rquickjs::Result<BigInt<'js>> {
+                move |ctx: Ctx<'js>, emu_id: usize, addr_val: Value<'js>| -> rquickjs::Result<BigInt<'js>> {
+                    let addr = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     let val = with_uc(&ctx, &host, emu_id, |uc| {
                         let mut b = [0u8; 8];
-                        uc.mem_read(addr as u64, &mut b)
+                        uc.mem_read(addr, &mut b)
                             .map_err(|e| throw_err(&ctx, format!("mem_read 失败: {e:?}")))?;
                         Ok(u64::from_le_bytes(b))
                     })?;
@@ -3105,12 +3249,13 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      addr: f64,
-                      v: BigInt<'js>|
+                      addr_val: Value<'js>,
+                      v: Value<'js>|
                       -> rquickjs::Result<()> {
-                    let raw = v.to_i64().unwrap_or(0) as u64;
+                    let addr = js_addr_to_u64_strict(&ctx, &addr_val)?;
+                    let raw = js_val_to_u64(&ctx, &v)?;
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        uc.mem_write(addr as u64, &raw.to_le_bytes())
+                        uc.mem_write(addr, &raw.to_le_bytes())
                             .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
                         Ok(())
                     })
@@ -3119,24 +3264,29 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
-    // V2: memScan(emuId, start, len, pattern) -> number[]
+    // V2: memScan(emuId, start, len, pattern) -> (number | bigint)[]
     {
         let host = Rc::clone(host);
         native.set(
             "memScan",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>,
+                move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      start: f64,
+                      start_val: Value<'js>,
                       len: f64,
                       pattern: String|
-                      -> rquickjs::Result<Vec<f64>> {
+                      -> rquickjs::Result<Array<'js>> {
+                    let start = js_addr_to_u64_strict(&ctx, &start_val)?;
                     let pat = parse_hex_pattern(&pattern).map_err(|e| throw_err(&ctx, e))?;
-                    with_uc(&ctx, &host, emu_id, |uc| {
-                        let hits = scan_memory(uc, start as u64, len.max(0.0) as u64, &pat);
-                        Ok(hits.into_iter().map(|a| a as f64).collect())
-                    })
+                    let hits = with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(scan_memory(uc, start, len.max(0.0) as u64, &pat))
+                    })?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, a) in hits.into_iter().enumerate() {
+                        arr.set(i, u64_to_js_safe_or_bigint(&ctx, a)?)?;
+                    }
+                    Ok(arr)
                 },
             )?,
         )?;
@@ -3151,13 +3301,13 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      addr: f64,
+                      addr_val: Value<'js>,
                       bytes: TypedArray<'js, u8>|
                       -> rquickjs::Result<usize> {
+                    let a = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     let slice = bytes.as_bytes().unwrap_or(&[]);
                     with_uc(&ctx, &host, emu_id, |uc| {
                         if !slice.is_empty() {
-                            let a = addr as u64;
                             uc.mem_write(a, slice)
                                 .map_err(|e| throw_err(&ctx, format!("memPatch 失败: {e:?}")))?;
                             let _ = uc.flush_cache(a, a.saturating_add(slice.len() as u64));
@@ -3176,10 +3326,10 @@ pub(super) fn register_native_bridge<'js>(
             "memNop",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, addr: f64, count: usize| -> rquickjs::Result<usize> {
+                move |ctx: Ctx<'js>, emu_id: usize, addr_val: Value<'js>, count: usize| -> rquickjs::Result<usize> {
+                    let a = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     let bytes = encode_arm64_nop(count.max(1));
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        let a = addr as u64;
                         uc.mem_write(a, &bytes)
                             .map_err(|e| throw_err(&ctx, format!("memNop 失败: {e:?}")))?;
                         let _ = uc.flush_cache(a, a.saturating_add(bytes.len() as u64));
@@ -3197,12 +3347,13 @@ pub(super) fn register_native_bridge<'js>(
             "memRet",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>,
+                move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      addr: f64,
+                      addr_val: Value<'js>,
                       has_val: bool,
-                      val: Value<'_>|
+                      val: Value<'js>|
                       -> rquickjs::Result<usize> {
+                    let a = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     let retval = if has_val {
                         Some(js_val_to_u64(&ctx, &val)? as i64)
                     } else {
@@ -3210,7 +3361,6 @@ pub(super) fn register_native_bridge<'js>(
                     };
                     let bytes = encode_arm64_ret(retval);
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        let a = addr as u64;
                         uc.mem_write(a, &bytes)
                             .map_err(|e| throw_err(&ctx, format!("memRet 失败: {e:?}")))?;
                         let _ = uc.flush_cache(a, a.saturating_add(bytes.len() as u64));
@@ -4571,6 +4721,425 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
+    // ── .rcap 真机快照回放与 What-If 改参重跑原语 ──
+    {
+        native.set(
+            "emuInspectCapture",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Object<'js>> {
+                let archive = crate::capture::CaptureArchive::load_file(Path::new(&path))
+                    .map_err(|e| throw_err(&ctx, e))?;
+                capture_summary_to_js(&ctx, &archive.summary())
+            })?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        let handles_table = Rc::clone(&handles_table);
+        native.set(
+            "emuLoadCapture",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      path: String,
+                      mode_str: Option<String>,
+                      policy_val: Option<Value<'js>>,
+                      package_name: Option<String>|
+                      -> rquickjs::Result<Object<'js>> {
+                    let mode = match mode_str.as_deref() {
+                        Some(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "无效的 capture mode: 不能为空字符串（支持 deterministic | hybrid | whatif）",
+                                ));
+                            }
+                            crate::capture_replay::CaptureReplayMode::parse_str(trimmed)
+                                .map_err(|e| throw_err(&ctx, e))?
+                        }
+                        None => crate::capture_replay::CaptureReplayMode::Deterministic,
+                    };
+                    let mut policy = crate::capture_replay::EscapePolicy::for_mode(mode);
+                    if let Some(pv) = policy_val {
+                        if !pv.is_null() && !pv.is_undefined() {
+                            if pv.is_array() || !pv.is_object() {
+                                return Err(throw_err(&ctx, "escapePolicy 必须为普通对象"));
+                            }
+                            let obj = pv.as_object().unwrap();
+                            for prop in obj.props::<String, Value<'js>>() {
+                                let (k, _) = prop?;
+                                if !matches!(
+                                    k.as_str(),
+                                    "libc" | "zlib" | "jni" | "svc" | "defaultExternal" | "symbols"
+                                ) {
+                                    return Err(throw_err(
+                                        &ctx,
+                                        format!(
+                                            "escapePolicy 包含未知键 `{k}`（仅支持 libc / zlib / jni / svc / defaultExternal / symbols）"
+                                        ),
+                                    ));
+                                }
+                            }
+                            let parse_route_field = |key: &str| -> rquickjs::Result<Option<crate::capture_replay::EscapeRoute>> {
+                                let v: Value<'js> = obj.get(key)?;
+                                if v.is_undefined() || v.is_null() {
+                                    return Ok(None);
+                                }
+                                let s = v.as_string().ok_or_else(|| {
+                                    throw_err(&ctx, format!("escapePolicy.{key} 必须为字符串"))
+                                })?.to_string()?;
+                                crate::capture_replay::EscapeRoute::parse_str(&s)
+                                    .map(Some)
+                                    .map_err(|e| throw_err(&ctx, e))
+                            };
+                            if let Some(r) = parse_route_field("libc")? {
+                                policy.libc = r;
+                            }
+                            if let Some(r) = parse_route_field("zlib")? {
+                                policy.zlib = r;
+                            }
+                            if let Some(r) = parse_route_field("jni")? {
+                                policy.jni = r;
+                            }
+                            if let Some(r) = parse_route_field("svc")? {
+                                policy.svc = r;
+                            }
+                            if let Some(r) = parse_route_field("defaultExternal")? {
+                                policy.default_external = r;
+                            }
+                            let syms_val: Value<'js> = obj.get("symbols")?;
+                            if !syms_val.is_undefined() && !syms_val.is_null() {
+                                if syms_val.is_array() || !syms_val.is_object() {
+                                    return Err(throw_err(
+                                        &ctx,
+                                        "escapePolicy.symbols 必须为 { [symbol]: route } 普通对象",
+                                    ));
+                                }
+                                let syms_obj = syms_val.as_object().unwrap();
+                                for prop in syms_obj.props::<String, Value<'js>>() {
+                                    let (k, v) = prop?;
+                                    let s = v.as_string().ok_or_else(|| {
+                                        throw_err(
+                                            &ctx,
+                                            format!("escapePolicy.symbols[{k}] 必须为字符串"),
+                                        )
+                                    })?.to_string()?;
+                                    let r = crate::capture_replay::EscapeRoute::parse_str(&s)
+                                        .map_err(|e| throw_err(&ctx, e))?;
+                                    policy.symbol_overrides.insert(k, r);
+                                }
+                            }
+                        }
+                    }
+                    let archive = crate::capture::CaptureArchive::load_file(Path::new(&path))
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let summary = archive.summary();
+                    let hooks = Rc::new(RefCell::new(JsHookTable::default()));
+                    let native_hooks = Rc::new(RefCell::new(JsNativeHookTable::default()));
+                    let emu = AndroidEmulator::from_loaded_capture_with_handler(
+                        archive,
+                        crate::capture_replay::CaptureLoadOptions {
+                            mode,
+                            policy: Some(policy),
+                            package_name,
+                        },
+                        Box::new(JsJniHandler::new(Rc::clone(&hooks))),
+                    )
+                    .map_err(|e| throw_err(&ctx, e))?;
+                    {
+                        let mut hb = hooks.borrow_mut();
+                        hb.diag = emu.diag().clone();
+                        hb.breadcrumbs = emu.breadcrumbs().clone();
+                    }
+                    let modules = Rc::new(RefCell::new(Vec::new()));
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "当前处于重入回调上下文，不可加载新模拟器实例")
+                    })?;
+                    let id = h.emus.len();
+                    handles_table.borrow_mut().push(EmuSharedHandles {
+                        jni_hooks: Rc::clone(&hooks),
+                        native_hooks: Rc::clone(&native_hooks),
+                        modules: Rc::clone(&modules),
+                    });
+                    h.emus.push(EmuEntry {
+                        emu,
+                        hooks,
+                        native_hooks,
+                        modules,
+                        snapshots: Vec::new(),
+                    });
+                    let out = Object::new(ctx.clone())?;
+                    out.set("emuId", id)?;
+                    out.set("summary", capture_summary_to_js(&ctx, &summary)?)?;
+                    Ok(out)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuResumeCapture",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      max_insns_val: Value<'js>,
+                      verify_exit: Option<bool>|
+                      -> rquickjs::Result<Object<'js>> {
+                    let max_instructions =
+                        if max_insns_val.is_undefined() || max_insns_val.is_null() {
+                            0usize
+                        } else {
+                            let v = js_addr_to_u64_strict(&ctx, &max_insns_val)?;
+                            usize::try_from(v).map_err(|_| {
+                                throw_err(&ctx, "maxInstructions 超出当前平台 usize 范围")
+                            })?
+                        };
+                    let _guard = JsCtxGuard::enter(&ctx);
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "当前处于重入回调上下文，不可调用 resume()")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, format!("无效的 emuId: {emu_id}")))?;
+                    let mut res = entry
+                        .emu
+                        .resume_captured(crate::capture_replay::CaptureResumeOptions {
+                            max_instructions,
+                            verify_exit: verify_exit.unwrap_or(false),
+                        })
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    if let Some(uc) = entry.emu.try_uc_mut() {
+                        let nh = Rc::clone(&entry.native_hooks);
+                        JsNativeHookTable::flush_ret_magic_leaves(&nh, emu_id, uc);
+                    }
+                    if let Ok(x0_now) = entry
+                        .emu
+                        .cpu()
+                        .reg_read(unicorn_engine::RegisterARM64::X0)
+                    {
+                        res.x0 = x0_now;
+                    }
+                    capture_resume_result_to_js(&ctx, &res)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuResetCapture",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<()> {
+                let mut h = host.try_borrow_mut().map_err(|_| {
+                    throw_err(&ctx, "当前处于重入回调上下文，不可调用 resetCapture()")
+                })?;
+                let entry = h
+                    .emus
+                    .get_mut(emu_id)
+                    .ok_or_else(|| throw_err(&ctx, format!("无效的 emuId: {emu_id}")))?;
+                entry.emu.reset_capture().map_err(|e| throw_err(&ctx, e))?;
+                let nh = Rc::clone(&entry.native_hooks);
+                if let Some(uc) = entry.emu.try_uc_mut() {
+                    nh.borrow().sync_after_tape_seek(uc);
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuCaptureStats",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Value<'js>> {
+                    let h = host.try_borrow().map_err(|_| {
+                        throw_err(&ctx, "当前处于重入回调上下文，不可读取 captureStats()")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, format!("无效的 emuId: {emu_id}")))?;
+                    match entry.emu.capture_stats() {
+                        Some(st) => Ok(capture_stats_to_js(&ctx, &st)?.into_value()),
+                        None => Ok(Value::new_null(ctx.clone())),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniBindHandle",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      raw_handle: Value<'js>,
+                      val: Value<'js>|
+                      -> rquickjs::Result<Value<'js>> {
+                    let handle = js_addr_to_u64_strict(&ctx, &raw_handle)?;
+                    if handle == 0 {
+                        return Err(throw_err(&ctx, "jni.bindHandle: handle 不能为 0"));
+                    }
+                    let bind_into = |objs: &mut crate::jni::ObjectTable| -> rquickjs::Result<Value<'js>> {
+                        let jobj = if let Some(s) = val.as_string() {
+                            JObject::String(s.to_string()?)
+                        } else if let Some(ta) = val.as_object().and_then(|o| o.as_typed_array::<u8>()) {
+                            JObject::ByteArray(ta.as_bytes().map(|b| b.to_vec()).unwrap_or_default())
+                        } else if let Some(ta) = val.as_object().and_then(|o| o.as_typed_array::<i8>()) {
+                            JObject::ByteArray(ta.as_bytes().map(|b| b.to_vec()).unwrap_or_default())
+                        } else if let Some(ta) = val.as_object().and_then(|o| o.as_typed_array::<u16>()) {
+                            let chars: Vec<u16> = ta
+                                .as_bytes()
+                                .map(|b| {
+                                    b.as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| u16::from_le_bytes(c))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            JObject::CharArray(chars)
+                        } else if let Some(ta) = val.as_object().and_then(|o| o.as_typed_array::<i32>()) {
+                            let ints: Vec<i32> = ta
+                                .as_bytes()
+                                .map(|b| {
+                                    b.as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| i32::from_le_bytes(c))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            JObject::IntArray(ints)
+                        } else if let Some(ta) = val.as_object().and_then(|o| o.as_typed_array::<i64>()) {
+                            let longs: Vec<i64> = ta
+                                .as_bytes()
+                                .map(|b| {
+                                    b.as_chunks::<8>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| i64::from_le_bytes(c))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            JObject::LongArray(longs)
+                        } else if let Some(ta) = val.as_object().and_then(|o| o.as_typed_array::<f32>()) {
+                            let floats: Vec<f32> = ta
+                                .as_bytes()
+                                .map(|b| {
+                                    b.as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| f32::from_le_bytes(c))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            JObject::FloatArray(floats)
+                        } else if let Some(ta) = val.as_object().and_then(|o| o.as_typed_array::<f64>()) {
+                            let doubles: Vec<f64> = ta
+                                .as_bytes()
+                                .map(|b| {
+                                    b.as_chunks::<8>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| f64::from_le_bytes(c))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            JObject::DoubleArray(doubles)
+                        } else if let Some(obj) = val.as_object() {
+                            let cls: String = obj.get("className").map_err(|_| {
+                                throw_err(
+                                    &ctx,
+                                    "jni.bindHandle: 对象值须为 string / TypedArray 或含 className 的普通对象",
+                                )
+                            })?;
+                            let mut fields = HashMap::new();
+                            let mut fresh_refs = Vec::new();
+                            if let Ok(fv) = obj.get::<_, Value<'js>>("fields") {
+                                if !fv.is_undefined() && !fv.is_null() {
+                                    if fv.is_array() || !fv.is_object() {
+                                        return Err(throw_err(
+                                            &ctx,
+                                            "jni.bindHandle: fields 必须为普通对象",
+                                        ));
+                                    }
+                                    let fobj = fv.as_object().unwrap();
+                                    for prop in fobj.props::<String, Value<'js>>() {
+                                        let (k, v) = match prop {
+                                            Ok(pair) => pair,
+                                            Err(e) => {
+                                                for r in fresh_refs {
+                                                    objs.delete_local(r);
+                                                }
+                                                return Err(e);
+                                            }
+                                        };
+                                        let (jval, fresh) = match js_field_val_to_jvalue(&ctx, v, "", objs) {
+                                            Ok(res) => res,
+                                            Err(e) => {
+                                                for r in fresh_refs {
+                                                    objs.delete_local(r);
+                                                }
+                                                return Err(e);
+                                            }
+                                        };
+                                        if fresh {
+                                            if let JValue::Object(r) = jval {
+                                                if !r.is_null() {
+                                                    fresh_refs.push(r);
+                                                }
+                                            }
+                                        }
+                                        fields.insert(k, jval);
+                                    }
+                                }
+                            }
+                            let obj_out = JObject::Custom {
+                                class_name: cls.replace('.', "/"),
+                                fields,
+                            };
+                            objs.insert_external(handle, obj_out);
+                            for r in fresh_refs {
+                                objs.delete_local(r);
+                            }
+                            return Ok(rquickjs::BigInt::from_u64(ctx.clone(), handle)?.into_value());
+                        } else {
+                            return Err(throw_err(
+                                &ctx,
+                                "jni.bindHandle: 不支持的绑定值类型（支持 string / Uint8Array / Int8Array / Uint16Array / Int32Array / BigInt64Array / Float32Array / Float64Array / { className, fields? }）",
+                            ));
+                        };
+                        objs.insert_external(handle, jobj);
+                        Ok(rquickjs::BigInt::from_u64(ctx.clone(), handle)?.into_value())
+                    };
+                    let mut f = Some(bind_into);
+                    if let Some(res) = with_active_objects(|objs| (f.take().unwrap())(objs)) {
+                        return res;
+                    }
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "当前处于重入回调上下文，不可调用 jni.bindHandle()")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, format!("无效的 emuId: {emu_id}")))?;
+                    (f.take().unwrap())(&mut entry.emu.jni_mut().objects)
+                },
+            )?,
+        )?;
+    }
+
     {
         let host = Rc::clone(host);
         native.set(
@@ -5121,10 +5690,10 @@ pub(super) fn register_native_bridge<'js>(
             "regSet",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>,
+                move |ctx: Ctx<'js>,
                       emu_id: usize,
                       name: String,
-                      val: Value<'_>|
+                      val: Value<'js>|
                       -> rquickjs::Result<()> {
                     let reg = parse_reg_name(&name)
                         .ok_or_else(|| throw_err(&ctx, format!("未知寄存器: {name}")))?;
@@ -5150,6 +5719,24 @@ pub(super) fn register_native_bridge<'js>(
                     let obj = Object::new(ctx.clone())?;
                     for (name, val) in pairs {
                         obj.set(name, val as f64)?;
+                    }
+                    Ok(obj)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "regDumpHex",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Object<'js>> {
+                    let pairs = with_uc(&ctx, &host, emu_id, |uc| Ok(dump_regs(uc)))?;
+                    let obj = Object::new(ctx.clone())?;
+                    for (name, val) in pairs {
+                        obj.set(name, format!("0x{val:016x}"))?;
                     }
                     Ok(obj)
                 },
@@ -7655,16 +8242,17 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      addr: f64,
+                      addr_val: Value<'js>,
                       func: Function<'js>|
                       -> rquickjs::Result<usize> {
+                    let addr = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     let persistent = Persistent::save(&ctx, func);
                     let handles = get_emu_handles(&ctx, &handles_table, emu_id)?;
                     with_unicorn_only(&ctx, &host, emu_id, "hook.replace", |uc| {
                         handles
                             .native_hooks
                             .borrow_mut()
-                            .add_replace_hook(emu_id, uc, addr as u64, persistent)
+                            .add_replace_hook(emu_id, uc, addr, persistent)
                             .map_err(|e| throw_err(&ctx, e))
                     })
                 },
@@ -7681,10 +8269,11 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
-                      addr: f64,
+                      addr_val: Value<'js>,
                       on_enter: Value<'js>,
                       on_leave: Value<'js>|
                       -> rquickjs::Result<usize> {
+                    let addr = js_addr_to_u64_strict(&ctx, &addr_val)?;
                     let enter_fn = if on_enter.is_function() {
                         Some(Persistent::save(
                             &ctx,
@@ -7710,7 +8299,7 @@ pub(super) fn register_native_bridge<'js>(
                         handles
                             .native_hooks
                             .borrow_mut()
-                            .add_attach_hook(emu_id, uc, addr as u64, enter_fn, leave_fn)
+                            .add_attach_hook(emu_id, uc, addr, enter_fn, leave_fn)
                             .map_err(|e| throw_err(&ctx, e))
                     })
                 },
@@ -7930,4 +8519,105 @@ fn apply_nic_js_obj(nic: &mut crate::os::net::VirtualNic, obj: &Object<'_>) {
             nic.ipv6 = ipv6;
         }
     }
+}
+
+fn capture_summary_to_js<'js>(
+    ctx: &Ctx<'js>,
+    s: &crate::capture::CaptureSummary,
+) -> rquickjs::Result<Object<'js>> {
+    let o = Object::new(ctx.clone())?;
+    o.set("packageName", s.package_name.as_str())?;
+    o.set("hookName", s.hook_name.as_str())?;
+    o.set("entryPc", rquickjs::BigInt::from_u64(ctx.clone(), s.entry_pc)?)?;
+    o.set("entryPcHex", format!("0x{:x}", s.entry_pc))?;
+    o.set(
+        "returnSentinel",
+        rquickjs::BigInt::from_u64(ctx.clone(), s.return_sentinel)?,
+    )?;
+    o.set("returnSentinelHex", format!("0x{:x}", s.return_sentinel))?;
+    o.set("entrySp", rquickjs::BigInt::from_u64(ctx.clone(), s.entry_sp)?)?;
+    o.set("entrySpHex", format!("0x{:x}", s.entry_sp))?;
+    o.set("osPageSize", s.os_page_size)?;
+    o.set("mteEnabled", s.mte_enabled)?;
+    o.set("terminatedReason", s.terminated_reason.as_str())?;
+    o.set("hasExitState", s.has_exit_state)?;
+    if let Some(x0) = s.exit_x0 {
+        o.set("exitX0", rquickjs::BigInt::from_u64(ctx.clone(), x0)?)?;
+        o.set("exitX0Hex", format!("0x{x0:x}"))?;
+    } else {
+        o.set("exitX0", Value::new_null(ctx.clone()))?;
+        o.set("exitX0Hex", Value::new_null(ctx.clone()))?;
+    }
+    if let Some(insns) = s.exit_insn_count {
+        o.set("exitInsnCount", insns)?;
+    } else {
+        o.set("exitInsnCount", Value::new_null(ctx.clone()))?;
+    }
+    o.set("moduleCount", s.module_count as u64)?;
+    let mods = Array::new(ctx.clone())?;
+    for (i, m) in s.emulated_modules.iter().enumerate() {
+        mods.set(i, m.as_str())?;
+    }
+    o.set("emulatedModules", mods)?;
+    o.set("initialPages", s.initial_page_count as u64)?;
+    o.set("nonZeroPages", s.non_zero_page_count as u64)?;
+    o.set("tbiAliases", s.tbi_alias_count as u64)?;
+    o.set("hasJniMeta", s.has_jni_meta)?;
+    o.set("jniVtableSlots", s.jni_vtable_slot_count as u64)?;
+    o.set("totalEvents", s.total_events as u64)?;
+    o.set("escapes", s.escape_count as u64)?;
+    o.set("jniEscapes", s.jni_escape_count as u64)?;
+    o.set("svcs", s.svc_count as u64)?;
+    o.set("memPatches", s.total_mem_patches as u64)?;
+    Ok(o)
+}
+
+fn capture_stats_to_js<'js>(
+    ctx: &Ctx<'js>,
+    st: &crate::capture_replay::CaptureReplayStats,
+) -> rquickjs::Result<Object<'js>> {
+    let o = Object::new(ctx.clone())?;
+    o.set("totalInsns", st.total_insns)?;
+    o.set("replayedEscapes", st.replayed_escapes)?;
+    o.set("hleEscapes", st.hle_escapes)?;
+    o.set("jniVmEscapes", st.jni_vm_escapes)?;
+    o.set("jniFallbackEscapes", st.jni_fallback_escapes)?;
+    o.set("svcReplayed", st.svc_replayed)?;
+    o.set("svcVfs", st.svc_vfs)?;
+    o.set("tbiAliasesMapped", st.tbi_aliases_mapped)?;
+    let divs = Array::new(ctx.clone())?;
+    for (i, d) in st.divergences.iter().enumerate() {
+        divs.set(i, d.as_str())?;
+    }
+    o.set("divergences", divs)?;
+    Ok(o)
+}
+
+fn capture_resume_result_to_js<'js>(
+    ctx: &Ctx<'js>,
+    res: &crate::capture_replay::CaptureResumeResult,
+) -> rquickjs::Result<Object<'js>> {
+    let o = Object::new(ctx.clone())?;
+    o.set("x0", res.x0 as f64)?;
+    o.set("x0BigInt", rquickjs::BigInt::from_u64(ctx.clone(), res.x0)?)?;
+    o.set("x0Hex", format!("0x{:x}", res.x0))?;
+    o.set("pc", rquickjs::BigInt::from_u64(ctx.clone(), res.pc)?)?;
+    o.set("pcHex", format!("0x{:x}", res.pc))?;
+    o.set("sp", rquickjs::BigInt::from_u64(ctx.clone(), res.sp)?)?;
+    o.set("spHex", format!("0x{:x}", res.sp))?;
+    o.set("nzcv", res.nzcv)?;
+    o.set("stats", capture_stats_to_js(ctx, &res.stats)?)?;
+    if let Some(ref v) = res.verify {
+        let vo = Object::new(ctx.clone())?;
+        vo.set("matched", v.matched)?;
+        let mm = Array::new(ctx.clone())?;
+        for (i, m) in v.mismatches.iter().enumerate() {
+            mm.set(i, m.as_str())?;
+        }
+        vo.set("mismatches", mm)?;
+        o.set("verify", vo)?;
+    } else {
+        o.set("verify", Value::new_null(ctx.clone()))?;
+    }
+    Ok(o)
 }

@@ -435,7 +435,7 @@ fn test_mcp_server_protocol_and_tools() {
         .expect("tools/list response");
     let list: Value = serde_json::from_str(&list_raw).unwrap();
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 45);
+    assert_eq!(tools.len(), 49);
     assert!(tools.iter().any(|t| t["name"] == "emu_set_time"));
     assert!(tools.iter().any(|t| t["name"] == "emu_get_time"));
     assert!(tools.iter().any(|t| t["name"] == "gui_get_context"));

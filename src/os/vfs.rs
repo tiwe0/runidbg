@@ -279,6 +279,10 @@ impl VirtualFs {
         self.tt_bus = bus;
     }
 
+    pub(crate) fn tt_bus(&self) -> Option<&std::sync::Arc<crate::timetravel::EventLogBus>> {
+        self.tt_bus.as_ref()
+    }
+
     pub(crate) fn set_replay_host_files(&mut self, files: HashMap<String, Vec<u8>>) {
         self.replay_host_files = files;
     }
@@ -329,6 +333,14 @@ impl VirtualFs {
         self.real_clock_advance_ns = snap.real_clock_advance_ns;
         self.boot_clock_explicit = snap.boot_clock_explicit;
         self.use_real_clock = snap.use_real_clock;
+    }
+
+    /// 重置 `.rcap` What-If 单次执行期间打开的动态 FD 与 PRNG 状态（保留用户挂载的文件、系统属性与时钟配置）
+    pub(crate) fn reset_capture_transient_state(&mut self) {
+        self.fds.retain(|&fd, _| fd <= 2);
+        self.next_fd = 3;
+        self.rng_state = 0x5A5A_1234_9E37_79B9;
+        self.libc_rand_state = 1;
     }
 
     pub(crate) fn export_tape_state(&self) -> VfsTapeState {

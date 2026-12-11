@@ -271,18 +271,17 @@ impl McpServer {
                 let target = args
                     .get("target")
                     .ok_or_else(|| anyhow!("缺少参数 target（符号名或地址）"))?;
-                let target_json = serde_json::to_string(target)?;
-                let call_args_json = match args.get("args") {
-                    Some(Value::Null) | None => "[]".to_string(),
-                    Some(v) => serde_json::to_string(v)?,
-                };
+                let target_js = format_js_call_target(target, mod_id.is_some())?;
+                let call_args_js = format_js_u64_args_array(args.get("args"))?;
                 let code = if let Some(mid) = mod_id {
                     format!(
                         "(() => {{ \
                             const entry = __mcp.mods[{mid}]; \
                             if (!entry) throw new Error('unknown modId: {mid}'); \
-                            const ret = entry.mod.call({target_json}, ...{call_args_json}); \
-                            return {{ retval: ret, retvalHex: '0x' + ret.toString(16) }}; \
+                            const emu = __mcp.emus[entry.emuId]; \
+                            const ret = entry.mod.call({target_js}, ...{call_args_js}); \
+                            const x0 = emu ? emu.regs.get64('x0') : BigInt(Math.trunc(ret)); \
+                            return {{ retval: ret, retvalBigInt: x0.toString(), retvalHex: '0x' + x0.toString(16) }}; \
                         }})()"
                     )
                 } else {
@@ -290,8 +289,9 @@ impl McpServer {
                         "(() => {{ \
                             const emu = __mcp.emus[{emu_id}]; \
                             if (!emu) throw new Error('unknown emuId: {emu_id}'); \
-                            const ret = emu.call({target_json}, ...{call_args_json}); \
-                            return {{ retval: ret, retvalHex: '0x' + ret.toString(16) }}; \
+                            const ret = emu.call({target_js}, ...{call_args_js}); \
+                            const x0 = emu.regs.get64('x0'); \
+                            return {{ retval: ret, retvalBigInt: x0.toString(), retvalHex: '0x' + x0.toString(16) }}; \
                         }})()"
                     )
                 };
@@ -307,16 +307,16 @@ impl McpServer {
                 let len = args.get("len").and_then(Value::as_u64).unwrap_or(64);
                 let code = match format_kind {
                     "cstring" => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return {{ value: e.mem.readCString({addr}, {len}) }}; }})()"
+                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return {{ value: e.mem.readCString({addr}n, {len}) }}; }})()"
                     ),
                     "u32" => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const v = e.mem.readU32({addr}); return {{ value: v, hex: '0x' + v.toString(16) }}; }})()"
+                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const v = e.mem.readU32({addr}n); return {{ value: v, hex: '0x' + v.toString(16) }}; }})()"
                     ),
                     "u64" => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const v = e.mem.readU64({addr}); return {{ value: v.toString(), hex: '0x' + v.toString(16) }}; }})()"
+                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const v = e.mem.readU64({addr}n); return {{ value: v.toString(), hex: '0x' + v.toString(16) }}; }})()"
                     ),
                     _ => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const b = e.mem.readBytes({addr}, {len}); return {{ hex: hex(b), length: b.length }}; }})()"
+                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const b = e.mem.readBytes({addr}n, {len}); return {{ hex: hex(b), length: b.length }}; }})()"
                     ),
                 };
                 self.eval_js_value(&code)
@@ -332,8 +332,8 @@ impl McpServer {
                     "(() => {{ \
                         const e = __mcp.emus[{emu_id}]; \
                         if (!e) throw new Error('unknown emuId'); \
-                        const hits = e.mem.scan({start}, {len}, {pat_json}); \
-                        return {{ total: hits.length, hits: hits.slice(0, {limit}).map(a => ({{ addr: a, hex: '0x' + a.toString(16) }})) }}; \
+                        const hits = e.mem.scan({start}n, {len}, {pat_json}); \
+                        return {{ total: hits.length, hits: hits.slice(0, {limit}).map(a => ({{ addr: typeof a === 'bigint' ? a.toString() : a, hex: '0x' + a.toString(16) }})) }}; \
                     }})()"
                 );
                 self.eval_js_value(&code)
@@ -341,7 +341,7 @@ impl McpServer {
             "emu_regs" => {
                 let emu_id = req_u64(args, "emuId")?;
                 let code = format!(
-                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return e.regs.dump(); }})()"
+                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return e.regs.dumpHex(); }})()"
                 );
                 self.eval_js_value(&code)
             }
@@ -614,7 +614,7 @@ impl McpServer {
                 let count = args.get("count").and_then(Value::as_u64).unwrap_or(16).clamp(1, 256);
                 let byte_len = count * 4;
                 let code = format!(
-                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return hex(e.mem.readBytes({addr}, {byte_len})); }})()"
+                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return hex(e.mem.readBytes({addr}n, {byte_len})); }})()"
                 );
                 let hex_val = self.eval_js_value(&code)?;
                 let hex_str = hex_val
@@ -648,11 +648,8 @@ impl McpServer {
                 let target = args
                     .get("target")
                     .ok_or_else(|| anyhow!("缺少参数 `target`"))?;
-                let target_json = serde_json::to_string(target)?;
-                let call_args_json = match args.get("args") {
-                    Some(Value::Null) | None => "[]".to_string(),
-                    Some(v) => serde_json::to_string(v)?,
-                };
+                let target_js = format_js_call_target(target, mod_id.is_some())?;
+                let call_args_js = format_js_u64_args_array(args.get("args"))?;
                 let level = args
                     .get("level")
                     .and_then(Value::as_str)
@@ -662,10 +659,10 @@ impl McpServer {
 
                 let invoke_expr = if let Some(mid) = mod_id {
                     format!(
-                        "const entry = __mcp.mods[{mid}]; if (!entry) throw new Error('unknown modId'); const ret = entry.mod.call({target_json}, ...{call_args_json});"
+                        "const entry = __mcp.mods[{mid}]; if (!entry) throw new Error('unknown modId'); const ret = entry.mod.call({target_js}, ...{call_args_js});"
                     )
                 } else {
-                    format!("const ret = e.call({target_json}, ...{call_args_json});")
+                    format!("const ret = e.call({target_js}, ...{call_args_js});")
                 };
                 let code = format!(
                     "(() => {{ \
@@ -676,7 +673,8 @@ impl McpServer {
                         try {{ \
                             {invoke_expr} \
                             stats = e.trace.stop(); \
-                            return {{ retval: ret, retvalHex: '0x' + ret.toString(16), trace: stats }}; \
+                            const x0 = e.regs.get64('x0'); \
+                            return {{ retval: ret, retvalBigInt: x0.toString(), retvalHex: '0x' + x0.toString(16), trace: stats }}; \
                         }} catch (err) {{ \
                             try {{ e.trace.stop(); }} catch (_) {{}} \
                             throw err; \
@@ -692,37 +690,37 @@ impl McpServer {
                 let call_target = args
                     .get("callTarget")
                     .ok_or_else(|| anyhow!("缺少参数 `callTarget`"))?;
-                let target_json = serde_json::to_string(call_target)?;
-                let call_args_json = match args.get("args") {
-                    Some(Value::Null) | None => "[]".to_string(),
-                    Some(v) => serde_json::to_string(v)?,
-                };
+                let target_js = format_js_call_target(call_target, mod_id.is_some())?;
+                let call_args_js = format_js_u64_args_array(args.get("args"))?;
                 let arg_count = args.get("argCount").and_then(Value::as_u64).unwrap_or(4).min(8);
 
                 let invoke_expr = if let Some(mid) = mod_id {
                     format!(
-                        "const entry = __mcp.mods[{mid}]; if (!entry) throw new Error('unknown modId'); const ret = entry.mod.call({target_json}, ...{call_args_json});"
+                        "const entry = __mcp.mods[{mid}]; if (!entry) throw new Error('unknown modId'); const ret = entry.mod.call({target_js}, ...{call_args_js});"
                     )
                 } else {
-                    format!("const ret = e.call({target_json}, ...{call_args_json});")
+                    format!("const ret = e.call({target_js}, ...{call_args_js});")
                 };
                 let code = format!(
                     "(() => {{ \
                         const e = __mcp.emus[{emu_id}]; \
                         if (!e) throw new Error('unknown emuId'); \
                         const captures = []; \
-                        const h = e.hook.attach({hook_addr}, {{ \
+                        const h = e.hook.attach({hook_addr}n, {{ \
                             onEnter(ctx) {{ \
-                                this._cap = {{ args: ctx.args({arg_count}).map(v => '0x' + v.toString(16)), retval: null }}; \
+                                const capArgs = []; \
+                                for (let i = 0; i < {arg_count}; i++) capArgs.push('0x' + ctx.reg64('x' + i).toString(16)); \
+                                this._cap = {{ args: capArgs, retval: null }}; \
                                 captures.push(this._cap); \
                             }}, \
                             onLeave(ctx) {{ \
-                                if (this._cap) this._cap.retval = '0x' + ctx.retval.toString(16); \
+                                if (this._cap) this._cap.retval = '0x' + ctx.reg64('x0').toString(16); \
                             }} \
                         }}); \
                         try {{ \
                             {invoke_expr} \
-                            return {{ retval: ret, retvalHex: '0x' + ret.toString(16), hits: captures.length, captures }}; \
+                            const x0 = e.regs.get64('x0'); \
+                            return {{ retval: ret, retvalBigInt: x0.toString(), retvalHex: '0x' + x0.toString(16), hits: captures.length, captures }}; \
                         }} finally {{ \
                             h.detach(); \
                         }} \
@@ -795,22 +793,23 @@ impl McpServer {
             "emu_jni_set_field" => {
                 let emu_id = req_u64(args, "emuId")?;
                 let field_name = serde_json::to_string(req_str(args, "fieldName")?)?;
-                let val_json = serde_json::to_string(args.get("value").unwrap_or(&Value::Null))?;
+                let val_json = format_js_value_lossless(args.get("value").unwrap_or(&Value::Null))?;
                 let sig_json = args
                     .get("sig")
                     .and_then(Value::as_str)
                     .map(serde_json::to_string)
                     .transpose()?
                     .unwrap_or_else(|| "undefined".to_string());
-                if let Some(obj_ref) = args.get("objRef").and_then(Value::as_u64) {
+                if let Some(raw_obj_ref) = args.get("objRef").filter(|v| !v.is_null()) {
+                    let obj_ref = parse_addr_val(Some(raw_obj_ref))?;
                     let code = format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); e.jni.setField({obj_ref}, {field_name}, {val_json}, {sig_json}); return {{ ok: true, value: e.jni.getField({obj_ref}, {field_name}) }}; }})()"
+                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); e.jni.setField({obj_ref}n, {field_name}, {val_json}, {sig_json}); const v = e.jni.getField({obj_ref}n, {field_name}); return {{ ok: true, value: typeof v === 'bigint' ? v.toString() : v }}; }})()"
                     );
                     self.eval_js_value(&code)
                 } else {
                     let cls_json = serde_json::to_string(req_str(args, "className")?)?;
                     let code = format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); e.jni.setStaticField({cls_json}, {field_name}, {val_json}, {sig_json}); return {{ ok: true, value: e.jni.getStaticField({cls_json}, {field_name}) }}; }})()"
+                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); e.jni.setStaticField({cls_json}, {field_name}, {val_json}, {sig_json}); const v = e.jni.getStaticField({cls_json}, {field_name}); return {{ ok: true, value: typeof v === 'bigint' ? v.toString() : v }}; }})()"
                     );
                     self.eval_js_value(&code)
                 }
@@ -819,17 +818,16 @@ impl McpServer {
                 let emu_id = req_u64(args, "emuId")?;
                 let cls_json = serde_json::to_string(req_str(args, "className")?)?;
                 let method_json = serde_json::to_string(req_str(args, "methodName")?)?;
-                let call_args_json = match args.get("args") {
-                    Some(Value::Null) | None => "[]".to_string(),
-                    Some(v) => serde_json::to_string(v)?,
+                let call_args_js = format_js_u64_args_array(args.get("args"))?;
+                let this_opt = match args.get("thisObj").filter(|v| !v.is_null()) {
+                    Some(raw_this) => {
+                        let r = parse_addr_val(Some(raw_this))?;
+                        format!("{{ this: {r}n }}")
+                    }
+                    None => "{}".to_string(),
                 };
-                let this_opt = args
-                    .get("thisObj")
-                    .and_then(Value::as_u64)
-                    .map(|r| format!("{{ this: {r} }}"))
-                    .unwrap_or_else(|| "{}".to_string());
                 let code = format!(
-                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const ret = e.jni.callNative({cls_json}, {method_json}, {call_args_json}, {this_opt}); return {{ ret }}; }})()"
+                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const ret = e.jni.callNative({cls_json}, {method_json}, {call_args_js}, {this_opt}); const x0 = e.regs.get64('x0'); return {{ ret, retBigInt: x0.toString(), retHex: '0x' + x0.toString(16) }}; }})()"
                 );
                 self.eval_js_value(&code)
             }
@@ -917,6 +915,65 @@ impl McpServer {
             "tape_info" => {
                 let path_json = serde_json::to_string(req_str(args, "path")?)?;
                 let code = format!("Emu.inspectTape({path_json})");
+                self.eval_js_value(&code)
+            }
+            "capture_info" => {
+                let resolved = self.resolve_mcp_path(req_str(args, "path")?)?;
+                let path_json = serde_json::to_string(&resolved.to_string_lossy())?;
+                let code = format!(
+                    "(() => {{ const s = Emu.inspectCapture({path_json}); return JSON.parse(JSON.stringify(s, (_, v) => typeof v === 'bigint' ? v.toString() : v)); }})()"
+                );
+                self.eval_js_value(&code)
+            }
+            "emu_load_capture" => {
+                let resolved = self.resolve_mcp_path(req_str(args, "path")?)?;
+                let path_json = serde_json::to_string(&resolved.to_string_lossy())?;
+                let norm = normalize_emu_time_opts(args)?;
+                let opts_str_lit = serde_json::to_string(&serde_json::to_string(&norm)?)?;
+                let code = format!(
+                    "(() => {{ \
+                        const id = __mcp.nextEmuId++; \
+                        const e = Emu.loadCapture({path_json}, JSON.parse({opts_str_lit})); \
+                        __mcp.emus[id] = e; \
+                        const s = JSON.parse(JSON.stringify(e.captureSummary, (_, v) => typeof v === 'bigint' ? v.toString() : v)); \
+                        return {{ emuId: id, backend: e.backend, summary: s }}; \
+                    }})()"
+                );
+                self.eval_js_value(&code)
+            }
+            "emu_resume_capture" => {
+                let emu_id = req_u64(args, "emuId")?;
+                let reset_first = opt_bool_strict(args, "resetFirst")?.unwrap_or(false);
+                let verify_opt = opt_bool_strict(args, "verify")?;
+                let verify_exit_opt = opt_bool_strict(args, "verifyExit")?;
+                if let (Some(a), Some(b)) = (verify_opt, verify_exit_opt) {
+                    if a != b {
+                        return Err(anyhow!("参数 `verify` ({a}) 与 `verifyExit` ({b}) 冲突"));
+                    }
+                }
+                let verify = verify_exit_opt.or(verify_opt).unwrap_or(false);
+                let max_insns = opt_u64_strict(args, "maxInstructions")?.unwrap_or(0);
+                let code = format!(
+                    "(() => {{ \
+                        const e = __mcp.emus[{emu_id}]; \
+                        if (!e) throw new Error('unknown emuId'); \
+                        if ({reset_first}) e.resetCapture(); \
+                        const r = e.resume({{ maxInstructions: {max_insns}n, verifyExit: {verify} }}); \
+                        return JSON.parse(JSON.stringify(r, (_, v) => typeof v === 'bigint' ? v.toString() : v)); \
+                    }})()"
+                );
+                self.eval_js_value(&code)
+            }
+            "emu_reset_capture" => {
+                let emu_id = req_u64(args, "emuId")?;
+                let code = format!(
+                    "(() => {{ \
+                        const e = __mcp.emus[{emu_id}]; \
+                        if (!e) throw new Error('unknown emuId'); \
+                        e.resetCapture(); \
+                        return {{ ok: true, emuId: {emu_id} }}; \
+                    }})()"
+                );
                 self.eval_js_value(&code)
             }
             "tt_record_start" => {
@@ -2457,6 +2514,83 @@ fn parse_addr_val(v: Option<&Value>) -> Result<u64> {
     Err(anyhow!("地址/数值参数必须是整数或十六进制字符串"))
 }
 
+fn format_js_call_target(target: &Value, allow_symbol: bool) -> Result<String> {
+    if let Some(u) = target.as_u64() {
+        return Ok(format!("{u}n"));
+    }
+    if let Some(s) = target.as_str() {
+        let trimmed = s.trim();
+        if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+            let u = parse_addr_val(Some(target))?;
+            return Ok(format!("{u}n"));
+        }
+        if !allow_symbol {
+            let u = parse_addr_val(Some(target))?;
+            return Ok(format!("{u}n"));
+        }
+        return Ok(serde_json::to_string(s)?);
+    }
+    Err(anyhow!("参数 `target` 必须是地址（整数/\"0x...\" 字符串）或导出符号名"))
+}
+
+fn format_js_u64_args_array(args_val: Option<&Value>) -> Result<String> {
+    match args_val {
+        None | Some(Value::Null) => Ok("[]".to_string()),
+        Some(Value::Array(items)) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(i) = item.as_i64() {
+                    parts.push(format!("{}n", i as u64));
+                } else {
+                    let u = parse_addr_val(Some(item))?;
+                    parts.push(format!("{u}n"));
+                }
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        Some(_) => Err(anyhow!("参数 `args` 必须是数组")),
+    }
+}
+
+/// 将任意 JSON 值序列化为 JS 表达式字面量：超过 JS 安全整数上限 (`2^53 - 1`) 的整数自动附加 `n` 后缀变为 `BigInt`，防止低位静默截断。
+fn format_js_value_lossless(v: &Value) -> Result<String> {
+    match v {
+        Value::Null => Ok("null".to_string()),
+        Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                if u > 9_007_199_254_740_991 {
+                    return Ok(format!("{u}n"));
+                }
+            } else if let Some(i) = n.as_i64() {
+                if i.unsigned_abs() > 9_007_199_254_740_991 {
+                    return Ok(format!("{i}n"));
+                }
+            }
+            Ok(n.to_string())
+        }
+        Value::String(s) => Ok(serde_json::to_string(s)?),
+        Value::Array(arr) => {
+            let mut parts = Vec::with_capacity(arr.len());
+            for el in arr {
+                parts.push(format_js_value_lossless(el)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        Value::Object(map) => {
+            let mut parts = Vec::with_capacity(map.len());
+            for (k, val) in map {
+                parts.push(format!(
+                    "{}: {}",
+                    serde_json::to_string(k)?,
+                    format_js_value_lossless(val)?
+                ));
+            }
+            Ok(format!("{{{}}}", parts.join(", ")))
+        }
+    }
+}
+
 fn tool_definitions() -> Value {
     let mut tools = json!([
         {
@@ -2527,8 +2661,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "emuId": { "type": "integer" },
                     "modId": { "type": "integer", "description": "Required when target is a symbol name" },
-                    "target": { "description": "Exported symbol name (string) or raw address (integer)" },
-                    "args": { "type": "array", "items": { "type": "integer" } }
+                    "target": { "anyOf": [{ "type": "integer" }, { "type": "string" }], "description": "Exported symbol name (string) or raw address (integer or '0x...' hex string)" },
+                    "args": { "type": "array", "items": { "anyOf": [{ "type": "integer" }, { "type": "string" }] } }
                 }
             }
         },
@@ -2654,8 +2788,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "emuId": { "type": "integer" },
                     "modId": { "type": "integer" },
-                    "target": { "description": "Exported symbol name or raw address" },
-                    "args": { "type": "array", "items": { "type": "integer" } },
+                    "target": { "anyOf": [{ "type": "integer" }, { "type": "string" }], "description": "Exported symbol name or raw address (integer or '0x...' hex string)" },
+                    "args": { "type": "array", "items": { "anyOf": [{ "type": "integer" }, { "type": "string" }] } },
                     "level": { "type": "string", "enum": ["fast", "reg_delta", "full"], "default": "reg_delta" },
                     "capacity": { "type": "integer", "default": 65536 }
                 }
@@ -2671,8 +2805,8 @@ fn tool_definitions() -> Value {
                     "emuId": { "type": "integer" },
                     "hookAddr": { "description": "Guest address to hook (int or '0x...')" },
                     "modId": { "type": "integer" },
-                    "callTarget": { "description": "Exported symbol name or address to invoke" },
-                    "args": { "type": "array", "items": { "type": "integer" } },
+                    "callTarget": { "anyOf": [{ "type": "integer" }, { "type": "string" }], "description": "Exported symbol name or address to invoke (integer or '0x...' hex string)" },
+                    "args": { "type": "array", "items": { "anyOf": [{ "type": "integer" }, { "type": "string" }] } },
                     "argCount": { "type": "integer", "default": 4 }
                 }
             }
@@ -2735,7 +2869,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "emuId": { "type": "integer" },
                     "className": { "type": "string" },
-                    "objRef": { "type": "integer" },
+                    "objRef": { "anyOf": [{ "type": "integer" }, { "type": "string" }], "description": "Instance jobject handle (integer or '0x...' hex string for 64-bit handles)" },
                     "fieldName": { "type": "string" },
                     "value": {},
                     "sig": { "type": "string", "description": "Optional JNI signature e.g. [C, I, J, Ljava/lang/String;" }
@@ -2752,8 +2886,8 @@ fn tool_definitions() -> Value {
                     "emuId": { "type": "integer" },
                     "className": { "type": "string" },
                     "methodName": { "type": "string" },
-                    "args": { "type": "array", "items": { "type": "integer" } },
-                    "thisObj": { "type": "integer", "description": "Optional jobject handle passed as X1 (this) for instance methods" }
+                    "args": { "type": "array", "items": { "anyOf": [{ "type": "integer" }, { "type": "string" }] } },
+                    "thisObj": { "anyOf": [{ "type": "integer" }, { "type": "string" }], "description": "Optional jobject handle (integer or '0x...' hex string) passed as X1 (this) for instance methods" }
                 }
             }
         },
@@ -2832,6 +2966,66 @@ fn tool_definitions() -> Value {
                 "required": ["path"],
                 "properties": {
                     "path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "capture_info",
+            "description": "Inspect an on-device .rcap replay capture file (entry/exit CPU state, touched pages, TBI aliases, JNI vtable slots, NativeEscape/SVC counts).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .rcap file" }
+                }
+            }
+        },
+        {
+            "name": "emu_load_capture",
+            "description": "Load an on-device .rcap capture into a desktop Unicorn emulator for 1:1 deterministic replay ('deterministic') or What-If input modification & re-execution ('hybrid'/'whatif'). Returns {emuId, backend, summary}.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .rcap file" },
+                    "mode": { "type": "string", "enum": ["deterministic", "hybrid", "whatif"], "description": "Replay mode (default: deterministic)" },
+                    "escapePolicy": { "type": "object", "description": "Optional per-category escape routing overrides ({libc, zlib, jni, svc, defaultExternal, symbols})" },
+                    "packageName": { "type": "string" },
+                    "device": { "type": ["string", "object"], "description": "Optional device profile preset or custom object" },
+                    "freezeLayout": { "type": "boolean" },
+                    "timeNs": { "type": ["integer", "string"] },
+                    "timeMs": { "type": ["integer", "string"] },
+                    "timeSecs": { "type": "number" },
+                    "clockStepNs": { "type": ["integer", "string"] },
+                    "realtimeOffsetNs": { "type": ["integer", "string"] },
+                    "bootTimeNs": { "type": ["integer", "string"] },
+                    "realClock": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "emu_resume_capture",
+            "description": "Resume execution of a loaded .rcap capture from its current CPU/memory state (optionally resetting to entry first for What-If loops). Supports bit-exact exit register verification via verify / verifyExit.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["emuId"],
+                "properties": {
+                    "emuId": { "type": "integer" },
+                    "resetFirst": { "type": "boolean", "description": "Reset pages and registers back to entry snapshot before resuming" },
+                    "verify": { "type": "boolean", "description": "Verify exit registers against on-device CaptureExitState" },
+                    "verifyExit": { "type": "boolean", "description": "Alias of verify: verify exit registers against on-device CaptureExitState" },
+                    "maxInstructions": { "type": "integer", "minimum": 0 }
+                }
+            }
+        },
+        {
+            "name": "emu_reset_capture",
+            "description": "Reset a loaded .rcap emulator instance back to its pristine entry memory pages and CPU registers in <1ms for rapid What-If sweeps.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["emuId"],
+                "properties": {
+                    "emuId": { "type": "integer" }
                 }
             }
         }

@@ -91,6 +91,10 @@ pub struct HookFilterSpec {
     pub str_contains: Option<(RegSpec, String)>,
     /// 入口内存单字节条件过滤（如 `[x1+0] != 0x30`）：全部逻辑与，容错读取不可读地址视为不匹配
     pub mem_clauses: Vec<MemByteClause>,
+    /// 单 Hook 覆盖是否同步产出 `.rcap` 真机重放快照（`None` 继承全局 `HybridConfig::capture_replay`）
+    pub capture_replay: Option<bool>,
+    /// 纯快照模式（`"mode": "capture"`）：仅产出 `.rcap` 跳过 `.rtrace` 指令追踪以大幅降低开销
+    pub capture_only: bool,
 }
 
 impl HookFilterSpec {
@@ -102,6 +106,8 @@ impl HookFilterSpec {
             && !self.probe_only
             && self.str_contains.is_none()
             && self.mem_clauses.is_empty()
+            && self.capture_replay.is_none()
+            && !self.capture_only
     }
 
     #[inline]
@@ -386,6 +392,12 @@ pub struct HybridConfig {
     pub shadow_return: bool,
     /// `.rtrace` 输出目录（Android 上由 Companion 打开 FD 写入 `/data/local/tmp/runidbg`）
     pub output_dir: String,
+    /// 是否在 Unicorn 模式下同步产出 `.rcap` 真机确定性重放快照（默认 `false`）
+    pub capture_replay: bool,
+    /// 单次 `.rcap` 捕获的内存保护上限（未压缩原始页 + diff 估算字节数，默认 64 MiB）
+    pub capture_max_bytes: usize,
+    /// 是否自动探测入口 `X0` (`JNIEnv*`) 的 `JNINativeInterface` vtable 槽位映射（默认 `true`）
+    pub capture_jni_vtable: bool,
 }
 
 impl Default for HybridConfig {
@@ -411,6 +423,9 @@ impl Default for HybridConfig {
             error_fallback: ErrorFallbackPolicy::Native,
             shadow_return: false,
             output_dir: "/data/local/tmp/runidbg".to_string(),
+            capture_replay: false,
+            capture_max_bytes: 64 * 1024 * 1024,
+            capture_jni_vtable: true,
         }
     }
 }
@@ -577,6 +592,20 @@ impl HybridConfig {
                 "output_dir" => {
                     cfg.output_dir = v.as_str()?.to_string();
                 }
+                "capture_replay" | "capture" | "snapshot" => {
+                    cfg.capture_replay = v.as_bool()?;
+                }
+                "capture_max_bytes" => {
+                    let raw = v.as_u64()?;
+                    cfg.capture_max_bytes = if raw == 0 {
+                        64 * 1024 * 1024
+                    } else {
+                        raw.clamp(1024 * 1024, 512 * 1024 * 1024) as usize
+                    };
+                }
+                "capture_jni_vtable" => {
+                    cfg.capture_jni_vtable = v.as_bool()?;
+                }
                 "hooks" => {
                     let MiniJson::Array(items) = v else {
                         return Err("hooks 字段必须为数组".to_string());
@@ -704,14 +733,28 @@ fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
                         filter.max_hits = Some(v.as_u64()? as usize);
                     }
                     "mode" => match v.as_str()?.trim().to_ascii_lowercase().as_str() {
-                        "probe" | "hit_only" | "hit-only" => filter.probe_only = true,
-                        "trace" | "full" | "record" => filter.probe_only = false,
+                        "probe" | "hit_only" | "hit-only" => {
+                            filter.probe_only = true;
+                            filter.capture_only = false;
+                        }
+                        "capture" | "replay" | "snapshot" => {
+                            filter.probe_only = false;
+                            filter.capture_only = true;
+                            filter.capture_replay = Some(true);
+                        }
+                        "trace" | "full" | "record" => {
+                            filter.probe_only = false;
+                            filter.capture_only = false;
+                        }
                         other => {
                             return Err(format!(
-                                "无效的 hook.mode `{other}`（仅支持 `trace` 或 `probe`）"
+                                "无效的 hook.mode `{other}`（支持 `trace`、`probe` 或 `capture`）"
                             ))
                         }
                     },
+                    "capture_replay" | "capture" | "snapshot" => {
+                        filter.capture_replay = Some(v.as_bool()?);
+                    }
                     "probe" | "probe_only" => {
                         filter.probe_only = v.as_bool()?;
                     }

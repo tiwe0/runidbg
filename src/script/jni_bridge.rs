@@ -278,6 +278,14 @@ impl JsHookTable {
         self.unhandled = None;
     }
 
+    /// 检查是否对指定类注册了任意字段/方法/通用 Hook（不含全局 `onUnhandled`，避免把所有 ART 类强制切进 JniVm）
+    pub fn has_class_hook(&self, class_name: &str) -> bool {
+        let norm = class_name.replace('.', "/");
+        self.hooks.keys().any(|(c, _)| c == &norm)
+            || self.field_hooks.keys().any(|(c, _, _)| c == &norm)
+            || self.method_hooks.keys().any(|(c, _, _)| c == &norm)
+    }
+
     pub fn set_unhandled(&mut self, func: Persistent<Function<'static>>) {
         self.unhandled = Some(func);
     }
@@ -325,7 +333,12 @@ impl JsJniHandler {
         if let Ok(func) = pfn.restore(&js_ctx) {
             let mut call_args = Args::new(js_ctx.clone(), args.len() + usize::from(obj.is_some()));
             if let Ok(this_meta) = Object::new(js_ctx.clone()) {
-                let _ = this_meta.set("ref", obj.map(|r| r.0 as f64).unwrap_or(0.0));
+                let ref_val = match obj {
+                    Some(r) => u64_to_js_safe_or_bigint(&js_ctx, r.0)
+                        .unwrap_or_else(|_| Value::new_number(js_ctx.clone(), r.0 as f64)),
+                    None => Value::new_number(js_ctx.clone(), 0.0),
+                };
+                let _ = this_meta.set("ref", ref_val);
                 let _ = this_meta.set("className", norm_cls.as_str());
                 let _ = this_meta.set("declaringClass", decl_cls.as_str());
                 let _ = this_meta.set("name", method.name.as_str());
@@ -335,7 +348,9 @@ impl JsJniHandler {
                 let _ = call_args.this(this_meta);
             }
             if let Some(this_obj) = obj {
-                let _ = call_args.push_arg(this_obj.0 as f64);
+                let arg0 = u64_to_js_safe_or_bigint(&js_ctx, this_obj.0)
+                    .unwrap_or_else(|_| Value::new_number(js_ctx.clone(), this_obj.0 as f64));
+                let _ = call_args.push_arg(arg0);
             }
             for a in args {
                 if let Ok(v) = jvalue_to_js(&js_ctx, a, ctx_jni.objects) {
@@ -405,7 +420,12 @@ impl JsJniHandler {
             if let Ok(info) = Object::new(js_ctx.clone()) {
                 let _ = info.set("kind", kind);
                 let _ = info.set("className", norm_cls.as_str());
-                let _ = info.set("thisObj", obj.map(|r| r.0 as f64).unwrap_or(0.0));
+                let this_val = match obj {
+                    Some(r) => u64_to_js_safe_or_bigint(&js_ctx, r.0)
+                        .unwrap_or_else(|_| Value::new_number(js_ctx.clone(), r.0 as f64)),
+                    None => Value::new_number(js_ctx.clone(), 0.0),
+                };
+                let _ = info.set("thisObj", this_val);
                 let _ = info.set("name", method.name.as_str());
                 let _ = info.set("sig", method.sig.as_str());
                 let _ = info.set("isStatic", method.is_static);
@@ -472,6 +492,34 @@ impl JsJniHandler {
     }
 }
 
+fn u64_to_js_safe_or_bigint<'js>(ctx: &Ctx<'js>, v: u64) -> rquickjs::Result<Value<'js>> {
+    if v > 9_007_199_254_740_991 {
+        Ok(rquickjs::BigInt::from_u64(ctx.clone(), v)?.into_value())
+    } else {
+        Ok(Value::new_number(ctx.clone(), v as f64))
+    }
+}
+
+fn i64_to_js_safe_or_bigint<'js>(ctx: &Ctx<'js>, v: i64) -> rquickjs::Result<Value<'js>> {
+    if v.unsigned_abs() > 9_007_199_254_740_991 {
+        Ok(rquickjs::BigInt::from_i64(ctx.clone(), v)?.into_value())
+    } else {
+        Ok(Value::new_number(ctx.clone(), v as f64))
+    }
+}
+
+fn js_bigint_to_u64_opt<'js>(val: &Value<'js>) -> Option<u64> {
+    val.as_big_int()?;
+    let ctx = val.ctx();
+    let str_fn: rquickjs::Function<'js> = ctx.globals().get("String").ok()?;
+    let s: String = str_fn.call((val.clone(),)).ok()?;
+    if s.starts_with('-') {
+        s.parse::<i64>().ok().map(|v| v as u64)
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
 fn jvalue_to_js<'js>(
     ctx: &Ctx<'js>,
     val: &JValue,
@@ -484,7 +532,7 @@ fn jvalue_to_js<'js>(
         JValue::Char(v) => Ok(Value::new_int(ctx.clone(), i32::from(v))),
         JValue::Short(v) => Ok(Value::new_int(ctx.clone(), i32::from(v))),
         JValue::Int(v) => Ok(Value::new_int(ctx.clone(), v)),
-        JValue::Long(v) => Ok(Value::new_number(ctx.clone(), v as f64)),
+        JValue::Long(v) => i64_to_js_safe_or_bigint(ctx, v),
         JValue::Float(v) => Ok(Value::new_float(ctx.clone(), f64::from(v))),
         JValue::Double(v) => Ok(Value::new_float(ctx.clone(), v)),
         JValue::Object(r) => {
@@ -493,7 +541,7 @@ fn jvalue_to_js<'js>(
             } else if let Some(s) = objects.get_string(r) {
                 Ok(rquickjs::String::from_str(ctx.clone(), s)?.into_value())
             } else {
-                Ok(Value::new_number(ctx.clone(), r.0 as f64))
+                u64_to_js_safe_or_bigint(ctx, r.0)
             }
         }
     }
@@ -526,10 +574,8 @@ fn js_to_jobject_inner<'js>(val: Value<'js>, objects: &mut ObjectTable) -> JObje
             0
         });
     }
-    if let Some(bi) = val.as_big_int() {
-        if let Ok(v) = bi.clone().to_i64() {
-            return JObjectRef(v as u64);
-        }
+    if let Some(u) = js_bigint_to_u64_opt(&val) {
+        return JObjectRef(u);
     }
     if let Ok(ta) = TypedArray::<u8>::from_value(val.clone()) {
         if let Some(slice) = ta.as_bytes() {
@@ -598,8 +644,8 @@ fn js_to_i64(val: &Value<'_>) -> i64 {
         i64::from(i)
     } else if let Some(n) = val.as_number() {
         n as i64
-    } else if let Some(bi) = val.as_big_int() {
-        bi.clone().to_i64().unwrap_or(0)
+    } else if let Some(u) = js_bigint_to_u64_opt(val) {
+        u as i64
     } else if let Some(b) = val.as_bool() {
         i64::from(b)
     } else {
@@ -612,6 +658,10 @@ fn js_to_f64(val: &Value<'_>) -> f64 {
 }
 
 impl JniHandler for JsJniHandler {
+    fn has_class_hook(&self, class_name: &str) -> bool {
+        self.table.borrow().has_class_hook(class_name)
+    }
+
     fn call_object_method(
         &mut self,
         ctx: &mut JniContext<'_>,

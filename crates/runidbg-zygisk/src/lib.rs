@@ -8,6 +8,7 @@
 //! - [`hybrid`]：线程本地重入池化 Unicorn 引擎、原生逃逸外层循环、自动 `dladdr` HLE 与直出 `.rtrace`。
 
 pub mod android;
+pub(crate) mod capture_recorder;
 pub mod config;
 pub mod hybrid;
 pub mod inline_hook;

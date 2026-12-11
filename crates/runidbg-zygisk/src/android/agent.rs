@@ -197,7 +197,7 @@ pub unsafe fn agent_init(config_json: Option<&str>, jni_env: *mut c_void) -> Res
         }
     }
 
-    let cfg = match config_json.map(str::trim) {
+    let mut cfg = match config_json.map(str::trim) {
         None | Some("") => HybridConfig::default(),
         Some(raw) => HybridConfig::from_json_str(raw)
             .map_err(|e| (-libc::EINVAL, format!("解析 Agent config JSON 失败: {e}")))?,
@@ -230,6 +230,9 @@ pub unsafe fn agent_init(config_json: Option<&str>, jni_env: *mut c_void) -> Res
 
     let rt = HybridRuntime::global();
     rt.detach_control_shm();
+    if cfg.package_name.is_empty() && !proc_name.is_empty() {
+        cfg.package_name = proc_name.clone();
+    }
     rt.set_config(cfg.clone());
     rt.set_control_poller(None);
 
@@ -283,23 +286,48 @@ pub unsafe fn agent_init(config_json: Option<&str>, jni_env: *mut c_void) -> Res
                 .join(", ");
             format!(" absorbed=[{s}]")
         };
-        match write_rtrace_atomically(&sink_dir, &filename, &ev.rtrace_bytes, 0o700, 0o600) {
-            Ok(()) => {
-                log_info(&format!(
-                    "saved agent trace: {}/{filename} (insns={} ext={} escapes={} svcs={} bytes={}){absorbed_log}",
-                    sink_dir.display(),
-                    ev.info.idx_insns,
-                    ev.info.ext_events,
-                    ev.escapes,
-                    ev.svc_count,
-                    ev.rtrace_bytes.len()
-                ));
+        if !ev.rtrace_bytes.is_empty() {
+            match write_rtrace_atomically(&sink_dir, &filename, &ev.rtrace_bytes, 0o700, 0o600) {
+                Ok(()) => {
+                    log_info(&format!(
+                        "saved agent trace: {}/{filename} (insns={} ext={} escapes={} svcs={} bytes={}){absorbed_log}",
+                        sink_dir.display(),
+                        ev.info.idx_insns,
+                        ev.info.ext_events,
+                        ev.escapes,
+                        ev.svc_count,
+                        ev.rtrace_bytes.len()
+                    ));
+                }
+                Err(err) => {
+                    log_warn(&format!(
+                        "failed to save agent trace {filename} into {}: {err}",
+                        sink_dir.display()
+                    ));
+                }
             }
-            Err(err) => {
-                log_warn(&format!(
-                    "failed to save agent trace {filename} into {}: {err}",
-                    sink_dir.display()
-                ));
+        }
+        if let Some(ref rcap) = ev.rcap_bytes {
+            let rcap_name = filename
+                .strip_suffix(".rtrace")
+                .map(|s| format!("{s}.rcap"))
+                .unwrap_or_else(|| format!("{filename}.rcap"));
+            match write_rtrace_atomically(&sink_dir, &rcap_name, rcap, 0o700, 0o600) {
+                Ok(()) => {
+                    log_info(&format!(
+                        "saved agent replay capture: {}/{rcap_name} (escapes={} svcs={} bytes={})",
+                        sink_dir.display(),
+                        ev.escapes,
+                        ev.svc_count,
+                        rcap.len()
+                    ));
+                }
+                Err(err) => {
+                    log_warn(&format!(
+                        "failed to save agent replay capture {rcap_name} into {}: {err}",
+                        sink_dir.display()
+                    ));
+                }
             }
         }
     })));

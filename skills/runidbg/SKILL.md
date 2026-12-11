@@ -88,13 +88,14 @@ Pick the exact playbook for what Stage 1 uncovered (full command recipes in [ref
 6. **Module-relative `--pc` in multi-module traces**: `--pc +0x1234` resolves against the first module in `.modules`. When multiple `.so` files are loaded, specify `--pc libtarget.so+0x1234`.
 7. **Global libc data symbols & unimplemented `STT_OBJECT`s**: `runidbg` automatically populates built-in libc data symbols (`environ` with Android env strings, `__sF`, `stdin`/`stdout`/`stderr`, `__stack_chk_guard`, `optind`/`tzname`/`__progname`, `_ctype_`) in a dedicated RW HLE data region (`0x1020_0000`) and allocates RW zeroed fallback memory (with a `WARN`) for any unimplemented `STT_OBJECT` instead of filling an executable trampoline. Only patch a GOT slot manually if a target requires non-zero custom data before `.init_array`.
 8. **Prevent false constant folding & `verify=UNCHECKED` in `decompile`**: pass `--verify-trace <second.rtrace>` whenever using `--fold-rodata` so dynamic per-request variables are never folded into constants, and pass `--elf <lib.so>[@base]` (or JS `elf: "<lib.so>"`) when `.rodata` constants need ELF read-only segment folding/backfill. Use `strings --final-only` / `--dedup-addr` to filter RC4 S-Box swap noise.
-9. **On-device APatch/Zygisk binary pulls**: never use `adb exec-out "su -c 'cat ...'"` (APatch `su` allocates a PTY and corrupts `\n` -> `\r\n`). Use [`scripts/zygisk-trace.sh pull`](../../scripts/zygisk-trace.sh) or `su -c 'cp ... /data/local/tmp/'` + `adb pull`.
+9. **On-device `.rcap` Snapshot → Desktop Replay & What-If Re-execution**: enable `"capture_replay": true` (or `"mode": "capture"` / hot control `capture <pat>`) in Unicorn mode on Android to capture touched 4 KiB pristine pages, TBI aliases, `JNIEnv*` vtable slots, and `NativeEscape`/`SVC` memory diffs into `.rcap`; pull to desktop for 1:1 `--verify` replay, `.rtrace`/`.rtape` export, or `Emu.loadCapture(path, { mode: "hybrid" })` + `emu.resetCapture()` + `emu.jni.bindHandle(64bitBigInt, ...)` + `emu.resume()` What-If input sweeps without patching Android env.
+10. **On-device APatch/Zygisk binary pulls**: never use `adb exec-out "su -c 'cat ...'"` (APatch `su` allocates a PTY and corrupts `\n` -> `\r\n`). Use [`scripts/zygisk-trace.sh pull`](../../scripts/zygisk-trace.sh) or `su -c 'cp ... /data/local/tmp/'` + `adb pull`.
 
 ---
 
 ## 4. Reference Index (Load On Demand)
 
-- **Offline CLI, `--json`, macOS GUI, & 45 MCP Tools**: [references/cli-reference.md](./references/cli-reference.md)
+- **Offline CLI, `--json`, macOS GUI, & 49 MCP Tools**: [references/cli-reference.md](./references/cli-reference.md)
 - **QuickJS Offline Emulation, JNI Objects/Arrays, Clock, `EnvDiag`, Hooks & `.rtape` Time-Travel**: [references/js-emulation.md](./references/js-emulation.md)
 - **On-Device `runidbg-zygisk` (Unicorn/QBDI, Filters, Probe Mode, Hot Control)**: [references/zygisk-ondevice.md](./references/zygisk-ondevice.md)
 - **Battle-Tested ARM64 Reversing Playbooks (VMP, Crypto, `batch-diff`, Anti-Debug)**: [references/reversing-playbooks.md](./references/reversing-playbooks.md)

@@ -513,6 +513,13 @@ impl ObjectTable {
         self.local_frames.push(HashMap::new());
     }
 
+    /// 排空所有残留未弹出的局部引用帧（供 `reset_capture()` 清理中途终止或超限留下的栈帧；保留 GlobalRef）
+    pub(crate) fn drain_local_frames(&mut self) {
+        while !self.local_frames.is_empty() {
+            let _ = self.pop_local_frame(JObjectRef::NULL);
+        }
+    }
+
     /// 弹出当前局部引用帧，精确扣减本帧新增/retain 的 LocalRef 计数并回收无引用对象（可选将 `keep` 移交到外层帧）
     pub fn pop_local_frame(&mut self, keep: JObjectRef) -> usize {
         let Some(frame) = self.local_frames.pop() else {
@@ -619,10 +626,36 @@ impl ObjectTable {
         }
     }
 
-    /// 分配一个 LocalRef 句柄（初始局部引用计数 = 1）
+    /// 绑定一个外部指定句柄（如真机捕获的原始 ART `jobject`/`jstring`/`jbyteArray` 句柄）为常驻 GlobalRef
+    pub fn insert_external(&mut self, handle: u64, obj: JObject) -> JObjectRef {
+        if handle == 0 {
+            return JObjectRef::NULL;
+        }
+        let prev = self.objects.insert(handle, obj);
+        self.array_class_names.remove(&handle);
+        self.global_refs.entry(handle).or_insert(1);
+        if let Some(old_obj) = prev {
+            let mut children = Vec::new();
+            Self::collect_child_refs(&old_obj, &mut children);
+            if !children.is_empty() {
+                self.reclaim_unreachable(children);
+            }
+        }
+        JObjectRef(handle)
+    }
+
+    /// 检查句柄是否已在桌面 `ObjectTable` 中注册（用于 What-If Hybrid JNI 分流判定）
+    pub fn contains_handle(&self, r: JObjectRef) -> bool {
+        !r.is_null() && self.objects.contains_key(&r.0)
+    }
+
+    /// 分配一个 LocalRef 句柄（初始局部引用计数 = 1；自动跳过已被 `insert_external` 占用的句柄）
     pub fn add_local(&mut self, obj: JObject) -> JObjectRef {
+        while self.next_handle == 0 || self.objects.contains_key(&self.next_handle) {
+            self.next_handle = self.next_handle.wrapping_add(1);
+        }
         let handle = self.next_handle;
-        self.next_handle += 1;
+        self.next_handle = self.next_handle.wrapping_add(1);
         self.objects.insert(handle, obj);
         self.local_refs.insert(handle, 1);
         if let Some(top) = self.local_frames.last_mut() {

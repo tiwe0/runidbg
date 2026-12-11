@@ -362,11 +362,23 @@ impl<D> CpuBackend for Unicorn<'_, D> {
     }
 
     fn mem_read(&self, addr: u64, buf: &mut [u8]) -> EmuResult<()> {
-        Ok(Unicorn::mem_read(self, addr, buf)?)
+        match Unicorn::mem_read(self, addr, buf) {
+            Ok(()) => Ok(()),
+            Err(_) if (addr >> 56) != 0 => {
+                Unicorn::mem_read(self, crate::capture::untag_tbi(addr), buf).map_err(Into::into)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn mem_write(&mut self, addr: u64, data: &[u8]) -> EmuResult<()> {
-        Ok(Unicorn::mem_write(self, addr, data)?)
+        match Unicorn::mem_write(self, addr, data) {
+            Ok(()) => Ok(()),
+            Err(_) if (addr >> 56) != 0 => {
+                Unicorn::mem_write(self, crate::capture::untag_tbi(addr), data).map_err(Into::into)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn mem_map(&mut self, addr: u64, size: u64, prot: Prot) -> EmuResult<()> {

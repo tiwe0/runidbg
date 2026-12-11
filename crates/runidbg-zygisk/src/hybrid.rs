@@ -19,10 +19,14 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use runidbg_arm64_emu_tracer::capture::{
+    CaptureCpuState, CaptureExitState, CaptureMeta, CaptureModule, CaptureTerminatedReason,
+};
 use runidbg_arm64_emu_tracer::tracer::{
     attach_code_hook, attach_mem_trace_hook, BinaryTracer, ExtKind, HleOpEvent, TraceArchiveInfo,
     TraceArchivePackOptions, TraceLevel, MAX_HLE_MEM_WRITE_PAYLOAD_BYTES,
 };
+use crate::capture_recorder::{probe_jni_vtable, read_host_fpcr_fpsr, ReplayCaptureState};
 use unicorn_engine::unicorn_const::{uc_error, Arch, HookType, MemType, Mode, Prot};
 use unicorn_engine::{Arm64CpuModel, RegisterARM64, UcHookId, Unicorn};
 
@@ -150,6 +154,8 @@ pub struct TraceOutputEvent {
     pub svc_count: u64,
     /// 本次外层轨迹执行期间被内部吸收（未单独产出内层 `.rtrace`）的兄弟 Hook 命中计数
     pub absorbed_hooks: Vec<(String, u64)>,
+    /// 可选同步产出的真机确定性重放快照（`.rcap`）压缩字节流
+    pub rcap_bytes: Option<Vec<u8>>,
 }
 
 /// 可插拔 `.rtrace` 输出回调
@@ -440,6 +446,10 @@ pub(crate) struct HookEntry {
     probe_hits: AtomicU64,
     /// 轻量命中探针模式（支持通过控制文件 `probe <pat>` / `trace <pat>` 运行期热切换）
     probe_only: AtomicBool,
+    /// 是否启用真机 `.rcap` 重放快照捕获（支持 `capture <pat>` 运行期热切换）
+    capture_replay: AtomicBool,
+    /// 是否纯 `.rcap` 快照模式（跳过 `.rtrace` 录制）
+    capture_only: AtomicBool,
     /// 运行期用户热停用标志（支持通过控制文件 `disable <pat>` / `enable <pat>` 切换，独立于卸载用 `disabled`）
     user_disabled: AtomicBool,
     /// 卸载阶段先置 `true`，令并发在途调用方直接尾跳转回退跳板，彻底消除卸载竞态
@@ -478,6 +488,8 @@ struct EngineState {
     /// 活跃 Hook 吸收追踪表：`(canonical_target_pc, hook_name)` 与对应命中计数
     absorbed_targets: Vec<(u64, String)>,
     absorbed_counts: Vec<u64>,
+    /// 单次调用活跃的真机 `.rcap` 快照捕获状态（独立于 `mapped_pages`，免疫 `unmap_ephemeral_pages`）
+    capture: Option<ReplayCaptureState>,
 }
 
 /// 带底部 `PROT_NONE` Guard Page 的独立 1:1 模拟缓冲（用于模拟栈与 ShadowCallStack）
@@ -566,7 +578,7 @@ struct PooledEngine {
     scs: GuardedBuffer,
     trace_level: TraceLevel,
     trace_capacity: usize,
-    symbol_cache: HashMap<u64, (Option<String>, u64)>,
+    symbol_cache: HashMap<u64, (Option<String>, Option<String>, u64)>,
     cxa_abort_cache: HashMap<u64, u64>,
     absorbed_hooks_epoch: u64,
     absorbed_uc_hooks: Vec<UcHookId>,
@@ -593,6 +605,7 @@ impl PooledEngine {
             current_entry_pc: 0,
             absorbed_targets: Vec::new(),
             absorbed_counts: Vec::new(),
+            capture: None,
         };
 
         let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, state)
@@ -632,9 +645,15 @@ impl PooledEngine {
             }
         }
 
-        // 4. 挂载缺页、中断与 BinaryTracer Hooks
+        // 4. 挂载缺页、中断、轻量 capture 指令计数与 BinaryTracer Hooks
         install_memory_hooks(&mut uc)?;
         install_intr_hook(&mut uc)?;
+        uc.add_code_hook(1, 0, |uc, _, _| {
+            if let Some(cap) = uc.get_data_mut().capture.as_mut() {
+                cap.executed_insns = cap.executed_insns.saturating_add(1);
+            }
+        })
+        .map_err(|e| format!("挂载 capture 指令计数 Hook 失败: {e:?}"))?;
         attach_code_hook(&mut uc, 1, 0, |st| &mut st.tracer)
             .map_err(|e| format!("挂载 BinaryTracer code hook 失败: {e}"))?;
         if level == TraceLevel::Full {
@@ -642,7 +661,8 @@ impl PooledEngine {
                 .map_err(|e| format!("挂载 BinaryTracer mem hook 失败: {e}"))?;
         }
 
-        let mut symbol_cache: HashMap<u64, (Option<String>, u64)> = HashMap::with_capacity(64);
+        let mut symbol_cache: HashMap<u64, (Option<String>, Option<String>, u64)> =
+            HashMap::with_capacity(64);
         seed_libc_ifunc_symbols(&mut symbol_cache);
 
         Ok(Self {
@@ -769,9 +789,11 @@ impl PooledEngine {
         va
     }
 
-    /// 使用 `dladdr` 精确查询宿主原生函数符号名与所属 DSO 基址 `dli_fbase`
-    /// （要求 `dli_saddr == canonical_pc`，防止非导出内部函数误判）
-    fn resolve_native_symbol(&mut self, target_pc: u64) -> (Option<String>, u64) {
+    /// 查询 `dladdr`（单次调用并完整缓存 `(symbol, lib_basename, fbase)`，避免热路径反复锁 `g_dl_mutex`）
+    fn resolve_native_symbol_with_lib(
+        &mut self,
+        target_pc: u64,
+    ) -> (Option<String>, Option<String>, u64) {
         let canonical = untag_tbi(target_pc);
         if let Some(cached) = self.symbol_cache.get(&canonical) {
             return cached.clone();
@@ -783,6 +805,14 @@ impl PooledEngine {
             untag_tbi(info.dli_fbase as usize as u64)
         } else {
             0
+        };
+        let lib_name = if ok != 0 && !info.dli_fname.is_null() {
+            unsafe { CStr::from_ptr(info.dli_fname) }
+                .to_str()
+                .ok()
+                .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+        } else {
+            None
         };
         let sym = if ok != 0
             && !info.dli_sname.is_null()
@@ -800,7 +830,7 @@ impl PooledEngine {
             self.symbol_cache.clear();
             seed_libc_ifunc_symbols(&mut self.symbol_cache);
         }
-        let val = (sym, fbase);
+        let val = (sym, lib_name, fbase);
         self.symbol_cache.insert(canonical, val.clone());
         val
     }
@@ -914,11 +944,13 @@ pub(crate) fn for_each_libc_ifunc_symbol(mut f: impl FnMut(u64, &'static str)) {
 
 /// 预装高频 libc 函数真实运行时地址（穿透 Android Bionic `STT_GNU_IFUNC` 隐藏实现如 `__memcpy_aarch64_simd` /
 /// `__memcpy_chk` / `__memset_chk` 与熵源函数，并用 `or_insert` 防止别名覆盖 `memcpy`）
-pub(crate) fn seed_libc_ifunc_symbols(cache: &mut HashMap<u64, (Option<String>, u64)>) {
+pub(crate) fn seed_libc_ifunc_symbols(
+    cache: &mut HashMap<u64, (Option<String>, Option<String>, u64)>,
+) {
     for_each_libc_ifunc_symbol(|va, name| {
         cache
             .entry(va)
-            .or_insert_with(|| (Some(name.to_string()), 0));
+            .or_insert_with(|| (Some(name.to_string()), Some("libc.so".to_string()), 0));
     });
 }
 
@@ -1192,6 +1224,7 @@ impl Drop for EngineLease {
     fn drop(&mut self) {
         let mut overflow_to_drop: Option<PooledEngine> = None;
         if let Some(mut eng) = self.engine.take() {
+            eng.uc.get_data_mut().capture = None;
             // 调用结束后立即卸载非栈页映射，消除跨调用的悬垂 host_ptr 风险
             eng.unmap_ephemeral_pages();
             let _ = THREAD_ENGINE_POOL.try_with(|cell| {
@@ -1278,6 +1311,15 @@ fn install_memory_hooks(uc: &mut Unicorn<'static, EngineState>) -> Result<(), St
                         }
                         // 若后备 host_ptr 未变，仅升级页权限
                         if meta.host_ptr == host_ptr && meta.is_shadow == is_shadow {
+                            if let Some(cap) = uc.get_data_mut().capture.as_mut() {
+                                cap.on_before_map_page(
+                                    uc_page,
+                                    host_ptr as *const u8,
+                                    perms,
+                                    is_shadow,
+                                    shadow_arc.as_deref(),
+                                );
+                            }
                             if uc.mem_protect(uc_page, UC_PAGE_SIZE, perms).is_ok() {
                                 return true;
                             }
@@ -1292,6 +1334,17 @@ fn install_memory_hooks(uc: &mut Unicorn<'static, EngineState>) -> Result<(), St
                         let st = uc.get_data_mut();
                         st.mapped_pages.remove(&uc_page);
                         st.shadow_refs.remove(&uc_page);
+                    }
+
+                    // 写前抓取 4 KiB 原始镜像（必须在 mem_map_ptr 放行 Unicorn 写入之前！）
+                    if let Some(cap) = uc.get_data_mut().capture.as_mut() {
+                        cap.on_before_map_page(
+                            uc_page,
+                            host_ptr as *const u8,
+                            perms,
+                            is_shadow,
+                            shadow_arc.as_deref(),
+                        );
                     }
 
                     // 先持有 Arc 再调用 mem_map_ptr，保证整个映射期间后备缓冲绝不释放
@@ -1574,16 +1627,45 @@ impl HybridRuntime {
         if let Ok(map) = self.hooks.read() {
             for entry in map.values() {
                 if hook_name_matches_pattern(&entry.name, pattern) {
-                    let prev = entry.probe_only.swap(probe_only, Ordering::AcqRel);
-                    if prev && !probe_only {
-                        // 从 probe 切回 trace 时顺手重置该 Hook 命中计数与去重集合，确保立刻产出轨迹
+                    let prev_probe = entry.probe_only.swap(probe_only, Ordering::AcqRel);
+                    let prev_cap_only = entry.capture_only.swap(false, Ordering::AcqRel);
+                    entry.capture_replay.store(false, Ordering::Release);
+                    if !probe_only && (prev_probe || prev_cap_only) {
+                        // 从 probe / capture 切回 trace 时顺手重置该 Hook 命中计数与去重集合，确保立刻产出轨迹
                         entry.hit_count.fetch_min(entry.skip_hits, Ordering::AcqRel);
                         if let Ok(mut seen) = entry.seen_unique.lock() {
                             seen.clear();
                         }
-                    } else if !prev && probe_only {
-                        // 从 trace 切回 probe 时顺手清零 probe_hits，避免显式 max_hits 探针被旧计数静默拦截
+                    } else if !prev_probe && probe_only {
+                        // 从 trace / capture 切回 probe 时顺手清零 probe_hits，避免显式 max_hits 探针被旧计数静默拦截
                         entry.probe_hits.store(0, Ordering::Release);
+                    }
+                    matched += 1;
+                }
+            }
+        }
+        matched
+    }
+
+    /// 运行期按名称子串（或 `"*"` 匹配全部）热切换 `.rcap` 重放快照捕获模式
+    pub fn set_hooks_capture_mode(
+        &self,
+        pattern: &str,
+        capture_replay: bool,
+        capture_only: bool,
+    ) -> usize {
+        let mut matched = 0usize;
+        if let Ok(map) = self.hooks.read() {
+            for entry in map.values() {
+                if hook_name_matches_pattern(&entry.name, pattern) {
+                    entry.capture_only.store(capture_only, Ordering::Release);
+                    entry.capture_replay.store(capture_replay, Ordering::Release);
+                    entry.probe_only.store(false, Ordering::Release);
+                    if capture_replay {
+                        entry.hit_count.fetch_min(entry.skip_hits, Ordering::AcqRel);
+                        if let Ok(mut seen) = entry.seen_unique.lock() {
+                            seen.clear();
+                        }
                     }
                     matched += 1;
                 }
@@ -1886,12 +1968,20 @@ impl HybridRuntime {
         if let Ok(mut ov) = self.active_hook_overrides.write() {
             ov.clear();
         }
-        // 同步还原全部已挂载 Hook 的 probe_only / user_disabled 到 config.json 默认值，避免控制文件删除后脑裂
+        // 同步还原全部已挂载 Hook 的 probe_only / capture / user_disabled 到 config.json 默认值，避免控制文件删除后脑裂
+        let cfg_capture = self.config().capture_replay;
         if let Ok(map) = self.hooks.read() {
             for entry in map.values() {
                 entry
                     .probe_only
                     .store(entry.filter.probe_only, Ordering::Release);
+                entry.capture_replay.store(
+                    entry.filter.capture_replay.unwrap_or(cfg_capture),
+                    Ordering::Release,
+                );
+                entry
+                    .capture_only
+                    .store(entry.filter.capture_only, Ordering::Release);
                 entry.user_disabled.store(false, Ordering::Release);
             }
         }
@@ -1910,7 +2000,9 @@ impl HybridRuntime {
             .filter(|d| {
                 matches!(
                     d,
-                    ControlDirective::SetHookMode { .. } | ControlDirective::SetHookEnabled { .. }
+                    ControlDirective::SetHookMode { .. }
+                        | ControlDirective::SetHookCapture { .. }
+                        | ControlDirective::SetHookEnabled { .. }
                 )
             })
             .cloned()
@@ -1959,6 +2051,17 @@ impl HybridRuntime {
                         crate::android::log_info(&format!(
                             "hook control -> mode={} pattern=`{pattern}` matched={n}",
                             if probe_only { "probe" } else { "trace" }
+                        ));
+                    }
+                }
+                ControlDirective::SetHookCapture {
+                    pattern,
+                    capture_only,
+                } => {
+                    if hook_ctrl_is_new {
+                        let n = self.set_hooks_capture_mode(&pattern, true, capture_only);
+                        crate::android::log_info(&format!(
+                            "hook control -> mode=capture(only={capture_only}) pattern=`{pattern}` matched={n}"
                         ));
                     }
                 }
@@ -2082,6 +2185,10 @@ impl HybridRuntime {
         }
         let hook_name = name.into();
         let mut initial_probe_only = filter.probe_only;
+        let mut initial_capture_replay = filter
+            .capture_replay
+            .unwrap_or(self.config().capture_replay);
+        let mut initial_capture_only = filter.capture_only;
         let mut initial_user_disabled = false;
         // 重放当前生效的热控制规则，确保预置控制文件与延迟 `dlopen` / `RegisterNatives` 挂载的 Hook 立即生效
         if let Ok(ov) = self.active_hook_overrides.read() {
@@ -2092,6 +2199,16 @@ impl HybridRuntime {
                         probe_only,
                     } if hook_name_matches_pattern(&hook_name, pattern) => {
                         initial_probe_only = *probe_only;
+                        initial_capture_only = false;
+                        initial_capture_replay = false;
+                    }
+                    ControlDirective::SetHookCapture {
+                        pattern,
+                        capture_only,
+                    } if hook_name_matches_pattern(&hook_name, pattern) => {
+                        initial_probe_only = false;
+                        initial_capture_replay = true;
+                        initial_capture_only = *capture_only;
                     }
                     ControlDirective::SetHookEnabled { pattern, enabled }
                         if hook_name_matches_pattern(&hook_name, pattern) =>
@@ -2119,6 +2236,8 @@ impl HybridRuntime {
             hit_count: AtomicU64::new(0),
             probe_hits: AtomicU64::new(0),
             probe_only: AtomicBool::new(initial_probe_only),
+            capture_replay: AtomicBool::new(initial_capture_replay),
+            capture_only: AtomicBool::new(initial_capture_only),
             user_disabled: AtomicBool::new(initial_user_disabled),
             disabled: AtomicBool::new(false),
         });
@@ -2406,10 +2525,19 @@ impl HybridRuntime {
         // 双后端调度：支持全局配置 + 单 Hook 覆写（例如 JNI_OnLoad 走 Unicorn、热点导出走 QBDI）；
         // 若配置为 `qbdi` 但未编入 `qbdi` feature，打印一次性错误日志并自动降级为 `unicorn`。
         let effective_backend = entry.backend_override.unwrap_or(cfg.backend);
+        let wants_capture = entry.capture_replay.load(Ordering::Acquire);
         let use_qbdi = match effective_backend {
             TraceBackend::Unicorn => false,
             TraceBackend::Qbdi => {
-                if crate::qbdi::is_qbdi_compiled() {
+                if wants_capture {
+                    static WARNED_QBDI_CAPTURE: AtomicBool = AtomicBool::new(false);
+                    if !WARNED_QBDI_CAPTURE.swap(true, Ordering::Relaxed) {
+                        crate::android::log_warn(
+                            "capture_replay/.rcap requires Unicorn backend; overriding qbdi to unicorn for capture hooks",
+                        );
+                    }
+                    false
+                } else if crate::qbdi::is_qbdi_compiled() {
                     true
                 } else {
                     static WARNED_NO_QBDI: AtomicBool = AtomicBool::new(false);
@@ -2508,6 +2636,7 @@ impl HybridRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn flush_trace_to_sink(
         &self,
         pooled: &PooledEngine,
@@ -2516,9 +2645,11 @@ impl HybridRuntime {
         escapes: u64,
         svc_count: u64,
         status: TraceFlushStatus<'_>,
+        rcap_bytes: Option<Vec<u8>>,
+        capture_only: bool,
     ) {
         let absorbed = pooled.collect_absorbed_hooks();
-        self.flush_tracer_to_sink(
+        self.flush_tracer_and_capture_to_sink(
             &pooled.uc.get_data().tracer,
             "unicorn",
             entry,
@@ -2527,10 +2658,12 @@ impl HybridRuntime {
             svc_count,
             status,
             &absorbed,
+            rcap_bytes,
+            capture_only,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn flush_tracer_to_sink(
         &self,
         tracer: &BinaryTracer,
@@ -2542,10 +2675,77 @@ impl HybridRuntime {
         status: TraceFlushStatus<'_>,
         absorbed_hooks: &[(String, u64)],
     ) {
+        self.flush_tracer_and_capture_to_sink(
+            tracer,
+            backend_name,
+            entry,
+            hit_index,
+            escapes,
+            svc_count,
+            status,
+            absorbed_hooks,
+            None,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_tracer_and_capture_to_sink(
+        &self,
+        tracer: &BinaryTracer,
+        backend_name: &str,
+        entry: &HookEntry,
+        hit_index: u64,
+        escapes: u64,
+        svc_count: u64,
+        status: TraceFlushStatus<'_>,
+        absorbed_hooks: &[(String, u64)],
+        rcap_bytes: Option<Vec<u8>>,
+        capture_only: bool,
+    ) {
         let sink = self.trace_sink.read().ok().and_then(|g| g.clone());
         let Some(sink) = sink else {
             return;
         };
+        if capture_only {
+            if rcap_bytes.is_some() {
+                self.emitted_trace_count.fetch_add(1, Ordering::AcqRel);
+                sink(TraceOutputEvent {
+                    hook_id: entry.hook_id,
+                    hook_name: entry.name.clone(),
+                    hit_index,
+                    target_pc: entry.target_pc,
+                    module_base: entry.module_base,
+                    tid: current_tid(),
+                    rtrace_bytes: Vec::new(),
+                    info: TraceArchiveInfo {
+                        version: 0,
+                        flags: 0,
+                        has_ext: false,
+                        compressed: false,
+                        base_addr: entry.module_base,
+                        modules: Vec::new(),
+                        idx_insns: 0,
+                        idx_raw_len: 0,
+                        idx_comp_len: 0,
+                        idx_crc32: 0,
+                        ext_events: 0,
+                        ext_raw_len: 0,
+                        ext_comp_len: 0,
+                        ext_crc32: 0,
+                        archive_file_len: 0,
+                        recorded_level: Some("capture_only".to_string()),
+                        note: None,
+                        meta: std::collections::BTreeMap::new(),
+                    },
+                    escapes,
+                    svc_count,
+                    absorbed_hooks: absorbed_hooks.to_vec(),
+                    rcap_bytes,
+                });
+            }
+            return;
+        }
         let absorbed_suffix = if absorbed_hooks.is_empty() {
             String::new()
         } else {
@@ -2627,6 +2827,7 @@ impl HybridRuntime {
                     escapes,
                     svc_count,
                     absorbed_hooks: absorbed_hooks.to_vec(),
+                    rcap_bytes,
                 });
             }
             Err(err) => {
@@ -2634,6 +2835,42 @@ impl HybridRuntime {
                     "failed to pack .rtrace for hook={} hit={}: {err}",
                     entry.name, hit_index
                 ));
+                if rcap_bytes.is_some() {
+                    self.emitted_trace_count.fetch_add(1, Ordering::AcqRel);
+                    sink(TraceOutputEvent {
+                        hook_id: entry.hook_id,
+                        hook_name: entry.name.clone(),
+                        hit_index,
+                        target_pc: entry.target_pc,
+                        module_base: entry.module_base,
+                        tid: current_tid(),
+                        rtrace_bytes: Vec::new(),
+                        info: TraceArchiveInfo {
+                            version: 0,
+                            flags: 0,
+                            has_ext: false,
+                            compressed: false,
+                            base_addr: entry.module_base,
+                            modules: Vec::new(),
+                            idx_insns: 0,
+                            idx_raw_len: 0,
+                            idx_comp_len: 0,
+                            idx_crc32: 0,
+                            ext_events: 0,
+                            ext_raw_len: 0,
+                            ext_comp_len: 0,
+                            ext_crc32: 0,
+                            archive_file_len: 0,
+                            recorded_level: Some("rtrace_pack_failed_rcap_only".to_string()),
+                            note: None,
+                            meta: std::collections::BTreeMap::new(),
+                        },
+                        escapes,
+                        svc_count,
+                        absorbed_hooks: absorbed_hooks.to_vec(),
+                        rcap_bytes,
+                    });
+                }
             }
         }
     }
@@ -2662,6 +2899,8 @@ impl HybridRuntime {
         };
 
         // 1. 重置内存态 BinaryTracer（零重新分配，并启用入口 X0..X7/SP 快照以便离线 decompile 自动 PASS）
+        let capture_enabled = entry.capture_replay.load(Ordering::Acquire);
+        let capture_only = capture_enabled && entry.capture_only.load(Ordering::Acquire);
         {
             let cur_epoch = self.router.read().map(|r| r.epoch()).unwrap_or(0);
             if pooled.absorbed_hooks_epoch != cur_epoch {
@@ -2670,15 +2909,23 @@ impl HybridRuntime {
             }
             let st = pooled.uc.get_data_mut();
             st.tracer.reset_in_memory();
-            st.tracer.set_record_entry_regs(true);
-            st.tracer.set_active(true);
+            st.tracer.set_record_entry_regs(!capture_only);
+            st.tracer.set_active(!capture_only);
             st.pending_escape = None;
             st.fatal_error = None;
             st.current_entry_pc = untag_tbi(entry.target_pc);
             st.absorbed_counts.fill(0);
+            st.capture = None;
         }
 
-        // 2. 将入口栈参数窗口安全拷贝至独立 1:1 模拟栈顶（硬件 MTE 下经 process_vm_readv 规避跨栈变量颗粒标签 SIGSEGV）
+        // 2. 在开启 .rcap 捕获时先清零池化模拟栈与 SCS，彻底杜绝跨调用脏字节污染初始快照；
+        //    再将入口栈参数窗口安全拷贝至独立 1:1 模拟栈顶
+        if capture_enabled {
+            unsafe {
+                std::ptr::write_bytes(pooled.stack.usable_base, 0, pooled.stack.usable_len);
+                std::ptr::write_bytes(pooled.scs.usable_base, 0, pooled.scs.usable_len);
+            }
+        }
         let emu_sp = pooled.stack.top_addr() - (INCOMING_STACK_ARG_WINDOW as u64);
         let orig_sp_tagged = ctx.sp;
         // SAFETY: emu_sp 位于已分配的 256 KiB 模拟栈内且对齐有效
@@ -2747,6 +2994,80 @@ impl HybridRuntime {
                 .reg_write_long(qreg, &raw)
                 .map_err(|e| make_setup_err(format!("写入寄存器 Q{i} 失败: {e:?}")))?;
         }
+        let (host_fpcr, host_fpsr) = read_host_fpcr_fpsr();
+        let _ = pooled.uc.reg_write(RegisterARM64::FPCR, host_fpcr);
+        let _ = pooled.uc.reg_write(RegisterARM64::FPSR, host_fpsr);
+
+        if capture_enabled {
+            let mut entry_x = ctx.x;
+            entry_x[30] = return_sentinel;
+            if cfg!(any(target_os = "android", target_os = "linux")) {
+                entry_x[18] = emu_scs_base;
+            }
+            let entry_cpu = CaptureCpuState {
+                x: entry_x,
+                sp: emu_sp,
+                pc: untag_tbi(entry.target_pc),
+                orig_caller_sp: orig_sp_tagged,
+                nzcv: ctx.nzcv,
+                q: ctx.q,
+                tpidr_el0: ctx.tpidr_el0,
+                tpidrro_el0: ctx.tpidrro_el0,
+                fpcr: host_fpcr,
+                fpsr: host_fpsr,
+            };
+            let modules: Vec<CaptureModule> = self
+                .router
+                .read()
+                .map(|r| {
+                    r.emulated_modules()
+                        .iter()
+                        .map(|m| CaptureModule {
+                            name: m.name.clone(),
+                            base: m.base,
+                            end: m.end,
+                            rx_ranges: m.rx_ranges.clone(),
+                            is_emulated: true,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let jni_meta = if cfg.capture_jni_vtable {
+                probe_jni_vtable(ctx.x[0], "", &entry.name, "")
+            } else {
+                None
+            };
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let meta = CaptureMeta {
+                package_name: cfg.package_name.clone(),
+                hook_name: entry.name.clone(),
+                timestamp_ms: ts_ms,
+                os_page_size: os_page_size() as u32,
+                mte_enabled: is_process_mte_enabled(),
+                return_sentinel,
+                emu_stack_base: pooled.stack.base_addr(),
+                emu_stack_size: pooled.stack.usable_len as u64,
+                emu_scs_base: pooled.scs.base_addr(),
+                emu_scs_size: pooled.scs.usable_len as u64,
+                terminated_reason: CaptureTerminatedReason::NormalReturn,
+                terminated_detail: String::new(),
+            };
+            pooled.uc.get_data_mut().capture = Some(ReplayCaptureState::new(
+                meta,
+                entry_cpu,
+                modules,
+                jni_meta,
+                pooled.stack.base_addr(),
+                pooled.stack.top_addr(),
+                emu_sp,
+                emu_scs_base,
+                pooled.scs.usable_len as u64,
+                cfg.capture_max_bytes,
+            ));
+        }
 
         // 4. 外层驱动循环：模拟执行 <-> 原生函数逃逸 / SVC 透传
         // `max_insns` 仅作为 Trace 录制上限：超出后关闭 Tracer 录制并继续把函数完整跑完至 RET，
@@ -2767,7 +3088,7 @@ impl HybridRuntime {
         let mut exited_normally = false;
         let mut nonlocal_return: Option<ReturnSentinelAnchor> = None;
 
-        let abort_with_err = |pooled: &PooledEngine,
+        let abort_with_err = |pooled: &mut PooledEngine,
                               cxa_guards: CxaGuardTracker,
                               cur_pc: u64,
                               escapes: u64,
@@ -2775,10 +3096,35 @@ impl HybridRuntime {
                               can_fallback_natively: bool,
                               message: String|
          -> EmulateError {
-            // 先回滚未释放的 C++ 静态初始化守卫，再尽力把已录制的半截 Trace 落盘供定位崩溃 PC！
+            // 先回滚未释放的 C++ 静态初始化守卫，再尽力把已录制的半截 Trace / Capture 落盘供定位崩溃 PC！
             drop(cxa_guards);
-            let insns = pooled.uc.get_data().tracer.stats.recorded_insns;
-            if insns > 0 {
+            let tracer_insns = pooled.uc.get_data().tracer.stats.recorded_insns;
+            let cap_insns = pooled
+                .uc
+                .get_data()
+                .capture
+                .as_ref()
+                .map(|c| c.executed_insns)
+                .unwrap_or(0);
+            let insns = tracer_insns.max(cap_insns);
+            let partial_rcap = pooled.uc.get_data_mut().capture.take().and_then(|cap| {
+                let archive = cap.finish(
+                    None,
+                    CaptureTerminatedReason::Error,
+                    message.clone(),
+                );
+                match archive.encode_bytes() {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        crate::android::log_error(&format!(
+                            "failed to encode partial .rcap on error for hook={} hit={}: {e}",
+                            entry.name, hit_index
+                        ));
+                        None
+                    }
+                }
+            });
+            if insns > 0 || partial_rcap.is_some() {
                 self.flush_trace_to_sink(
                     pooled,
                     entry,
@@ -2786,6 +3132,8 @@ impl HybridRuntime {
                     escapes,
                     svc_count,
                     TraceFlushStatus::Error(&message),
+                    partial_rcap,
+                    capture_only,
                 );
             }
             EmulateError {
@@ -2858,12 +3206,24 @@ impl HybridRuntime {
             }
 
             if let Some(escape) = pooled.uc.get_data_mut().pending_escape.take() {
-                let now_recorded = pooled.uc.get_data().tracer.stats.total_insns;
-                // 无论是否在录制态，均检测连续零进展逃逸，并在非录制/无限录制态累计防失控配额
-                let stalled = if tracing_active {
+                let now_recorded = pooled
+                    .uc
+                    .get_data()
+                    .capture
+                    .as_ref()
+                    .map(|c| c.executed_insns)
+                    .unwrap_or_else(|| pooled.uc.get_data().tracer.stats.total_insns);
+                // 无论是否在录制态，均检测连续零进展逃逸：
+                // - 有指令计数（tracing_active 或 capture_enabled）时看指令数是否前进；
+                // - 无计数时仅对 ExternalCall 且 pc_after == cur_pc（0 指令立即逃逸）判定零进展，避免误杀正常循环！
+                let has_insn_counter =
+                    tracing_active || pooled.uc.get_data().capture.is_some();
+                let stalled = if has_insn_counter {
                     now_recorded == last_recorded_insns
                 } else {
-                    last_escape_sig == (cur_pc, pc_after)
+                    matches!(escape, EscapeRequest::ExternalCall { .. })
+                        && untag_tbi(pc_after) == untag_tbi(cur_pc)
+                        && last_escape_sig == (cur_pc, pc_after)
                 };
                 if stalled {
                     zero_progress_escapes += 1;
@@ -2916,6 +3276,7 @@ impl HybridRuntime {
                         pooled.sync_router_epoch();
 
                         if untag_tbi(lr) == return_sentinel {
+                            let _ = pooled.uc.reg_write(RegisterARM64::PC, return_sentinel);
                             exited_normally = true;
                             break;
                         }
@@ -2928,6 +3289,17 @@ impl HybridRuntime {
                         let mut x = [0u64; 6];
                         for (i, slot) in x.iter_mut().enumerate() {
                             *slot = pooled.uc.reg_read(GPR_REGS[i]).unwrap_or(0);
+                        }
+                        let uc_sp_before_svc = pooled.uc.reg_read(RegisterARM64::SP).unwrap_or(0);
+                        let svc_insn_count = pooled
+                            .uc
+                            .get_data()
+                            .capture
+                            .as_ref()
+                            .map(|c| c.executed_insns)
+                            .unwrap_or_else(|| pooled.uc.get_data().tracer.stats.total_insns);
+                        if let Some(cap) = pooled.uc.get_data_mut().capture.as_mut() {
+                            cap.sync_before_boundary(uc_sp_before_svc, &x);
                         }
                         let args = SvcArgs {
                             nr,
@@ -2965,6 +3337,18 @@ impl HybridRuntime {
                                 )
                             };
                             if jumped != 0 {
+                                if let Some(cap) = pooled.uc.get_data_mut().capture.as_mut() {
+                                    let patches = cap.diff_after_boundary();
+                                    cap.record_svc(
+                                        svc_insn_count,
+                                        next_pc.wrapping_sub(4),
+                                        nr,
+                                        x,
+                                        anchor.ret_x[0],
+                                        patches,
+                                        true,
+                                    );
+                                }
                                 nonlocal_return = Some(anchor);
                                 exited_normally = true;
                                 break;
@@ -2987,6 +3371,18 @@ impl HybridRuntime {
                             if let Some(hle) = res.hle_event {
                                 pooled.uc.get_data_mut().tracer.record_hle_event(hle);
                             }
+                            if let Some(cap) = pooled.uc.get_data_mut().capture.as_mut() {
+                                let patches = cap.diff_after_boundary();
+                                cap.record_svc(
+                                    svc_insn_count,
+                                    next_pc.wrapping_sub(4),
+                                    nr,
+                                    x,
+                                    res.ret_x0,
+                                    patches,
+                                    res.terminate_emulation,
+                                );
+                            }
                             if res.memory_mutated {
                                 invalidate_host_region_cache();
                                 pooled.unmap_ephemeral_pages();
@@ -2995,9 +3391,19 @@ impl HybridRuntime {
                                 break;
                             }
                         } else {
-                            let _ = pooled
-                                .uc
-                                .reg_write(RegisterARM64::X0, (-libc::ENOSYS as i64) as u64);
+                            let enosys = (-libc::ENOSYS as i64) as u64;
+                            let _ = pooled.uc.reg_write(RegisterARM64::X0, enosys);
+                            if let Some(cap) = pooled.uc.get_data_mut().capture.as_mut() {
+                                cap.record_svc(
+                                    svc_insn_count,
+                                    next_pc.wrapping_sub(4),
+                                    nr,
+                                    x,
+                                    enosys,
+                                    Vec::new(),
+                                    false,
+                                );
+                            }
                         }
                         // Unicorn ARM64 在 EXCP_SWI 回调时 PC 已指向 svc_pc + 4，直接从 next_pc 继续！
                         cur_pc = next_pc;
@@ -3007,7 +3413,16 @@ impl HybridRuntime {
             }
 
             if let Some(err) = pooled.uc.get_data_mut().fatal_error.take() {
-                let no_side_effects = pooled.uc.get_data().tracer.stats.total_insns == 0
+                let exec_insns = pooled
+                    .uc
+                    .get_data()
+                    .capture
+                    .as_ref()
+                    .map(|c| c.executed_insns)
+                    .unwrap_or_else(|| pooled.uc.get_data().tracer.stats.total_insns);
+                let no_side_effects = exec_insns == 0
+                    && post_trace_insns == 0
+                    && untag_tbi(pc_after) == untag_tbi(entry.target_pc)
                     && escapes == 0
                     && svc_count == 0;
                 return Err(abort_with_err(
@@ -3033,7 +3448,16 @@ impl HybridRuntime {
                 continue;
             }
 
-            let no_side_effects = pooled.uc.get_data().tracer.stats.total_insns == 0
+            let exec_insns = pooled
+                .uc
+                .get_data()
+                .capture
+                .as_ref()
+                .map(|c| c.executed_insns)
+                .unwrap_or_else(|| pooled.uc.get_data().tracer.stats.total_insns);
+            let no_side_effects = exec_insns == 0
+                && post_trace_insns == 0
+                && untag_tbi(pc_after) == untag_tbi(entry.target_pc)
                 && escapes == 0
                 && svc_count == 0;
             return Err(abort_with_err(
@@ -3088,13 +3512,70 @@ impl HybridRuntime {
             pooled.sync_router_epoch();
         }
 
-        // 6. 直接从内存打包压缩为 `.rtrace` 并投递至输出回调
+        // 6. 直接从内存打包压缩为 `.rtrace`（及可选 `.rcap`）并投递至输出回调
+        let rcap_bytes = pooled.uc.get_data_mut().capture.take().and_then(|cap| {
+            let mut ex = CaptureExitState {
+                insn_count: cap.executed_insns,
+                ..Default::default()
+            };
+            for (i, &reg) in GPR_REGS.iter().enumerate() {
+                ex.x[i] = pooled.uc.reg_read(reg).unwrap_or(0);
+            }
+            for (i, &qreg) in Q_REGS.iter().enumerate() {
+                if let Ok(bytes) = pooled.uc.reg_read_long(qreg) {
+                    let mut raw = [0u8; 16];
+                    let n = bytes.len().min(16);
+                    raw[..n].copy_from_slice(&bytes[..n]);
+                    ex.q[i][0] = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    ex.q[i][1] = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                }
+            }
+            ex.sp = pooled.uc.reg_read(RegisterARM64::SP).unwrap_or(0);
+            ex.pc = pooled.uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+            ex.nzcv = pooled.uc.reg_read(RegisterARM64::NZCV).unwrap_or(0);
+            if let Some(anchor) = nonlocal_return {
+                ex.x[..9].copy_from_slice(&anchor.ret_x);
+                ex.q[..8].copy_from_slice(&anchor.ret_q);
+                ex.nzcv = anchor.ret_nzcv;
+                ex.pc = return_sentinel;
+            }
+            let (reason, detail) = if nonlocal_return.is_some() {
+                (CaptureTerminatedReason::NonlocalNativeReturn, String::new())
+            } else if !exited_normally {
+                (
+                    CaptureTerminatedReason::Error,
+                    "terminated_by_exit_svc".to_string(),
+                )
+            } else {
+                (CaptureTerminatedReason::NormalReturn, String::new())
+            };
+            let archive = cap.finish(Some(ex), reason, detail);
+            match archive.encode_bytes() {
+                Ok(b) => Some(b),
+                Err(err) => {
+                    crate::android::log_error(&format!(
+                        "failed to encode .rcap for hook={} hit={}: {err}",
+                        entry.name, hit_index
+                    ));
+                    None
+                }
+            }
+        });
         let flush_status = if nonlocal_return.is_some() {
             TraceFlushStatus::NonlocalNativeReturn
         } else {
             TraceFlushStatus::Ok
         };
-        self.flush_trace_to_sink(pooled, entry, hit_index, escapes, svc_count, flush_status);
+        self.flush_trace_to_sink(
+            pooled,
+            entry,
+            hit_index,
+            escapes,
+            svc_count,
+            flush_status,
+            rcap_bytes,
+            capture_only,
+        );
 
         Ok(if exited_normally {
             EmulateOutcome::Completed
@@ -3212,6 +3693,27 @@ fn execute_native_escape(
     let arg0 = frame.x[0];
     let arg1 = frame.x[1];
     let arg2 = frame.x[2];
+    let escape_args_x = frame.x;
+    let escape_args_q = frame.q;
+    let x29_fp = pooled.uc.reg_read(RegisterARM64::X29).unwrap_or(0);
+    let escape_caller_pc = if untag_tbi(lr) == emulation_return_sentinel() || lr < 4 {
+        0
+    } else {
+        lr.wrapping_sub(4)
+    };
+    let escape_insn_count = pooled
+        .uc
+        .get_data()
+        .capture
+        .as_ref()
+        .map(|c| c.executed_insns)
+        .unwrap_or_else(|| pooled.uc.get_data().tracer.stats.total_insns);
+    if let Some(cap) = pooled.uc.get_data_mut().capture.as_mut() {
+        let mut hints = [0u64; 10];
+        hints[..9].copy_from_slice(&escape_args_x);
+        hints[9] = x29_fp;
+        cap.sync_before_boundary(uc_sp_tagged, &hints);
+    }
 
     extern "C" fn escape_call_body(raw: *mut c_void) {
         // SAFETY: raw 指向调用方栈帧上独占的 NativeCallFrame
@@ -3232,6 +3734,25 @@ fn execute_native_escape(
         )
     };
     if jumped != 0 {
+        let (sym, lib_name, _) = pooled.resolve_native_symbol_with_lib(target_pc);
+        if let Some(cap) = pooled.uc.get_data_mut().capture.as_mut() {
+            let patches = cap.diff_after_boundary();
+            cap.record_escape(
+                escape_insn_count,
+                escape_caller_pc,
+                target_pc,
+                lr,
+                sym,
+                lib_name,
+                escape_args_x,
+                escape_args_q,
+                anchor.ret_x,
+                anchor.ret_q,
+                anchor.ret_nzcv,
+                patches,
+                true,
+            );
+        }
         return Ok(Some(anchor));
     }
 
@@ -3246,8 +3767,27 @@ fn execute_native_escape(
     }
     let _ = pooled.uc.reg_write(RegisterARM64::NZCV, frame.nzcv);
 
-    // 仅在精确符号匹配时记录 HLE 扩展事件与 C++ 静态初始化守卫状态
-    let (resolved_sym, resolved_fbase) = pooled.resolve_native_symbol(target_pc);
+    // 仅在精确符号匹配时记录 HLE 扩展事件与 C++ 静态初始化守卫状态（symbol_cache 已缓存三元组，零重复 dladdr）
+    let (resolved_sym, resolved_lib, resolved_fbase) =
+        pooled.resolve_native_symbol_with_lib(target_pc);
+    if let Some(cap) = pooled.uc.get_data_mut().capture.as_mut() {
+        let patches = cap.diff_after_boundary();
+        cap.record_escape(
+            escape_insn_count,
+            escape_caller_pc,
+            target_pc,
+            lr,
+            resolved_sym.clone(),
+            resolved_lib,
+            escape_args_x,
+            escape_args_q,
+            frame.x,
+            frame.q,
+            frame.nzcv,
+            patches,
+            false,
+        );
+    }
     if let Some(sym) = resolved_sym {
         let stripped = sym.trim_start_matches('_');
         let base_sym = stripped.split('$').next().unwrap_or(stripped);
@@ -3830,6 +4370,7 @@ enum ControlDirective {
     Stop,
     ResetAndStart,
     SetHookMode { pattern: String, probe_only: bool },
+    SetHookCapture { pattern: String, capture_only: bool },
     SetHookEnabled { pattern: String, enabled: bool },
 }
 
@@ -3864,6 +4405,14 @@ fn parse_control_directives(raw: &str) -> Vec<ControlDirective> {
             "trace" | "full" => out.push(ControlDirective::SetHookMode {
                 pattern: arg,
                 probe_only: false,
+            }),
+            "capture" | "snapshot" => out.push(ControlDirective::SetHookCapture {
+                pattern: arg,
+                capture_only: true,
+            }),
+            "capture_trace" | "trace_capture" => out.push(ControlDirective::SetHookCapture {
+                pattern: arg,
+                capture_only: false,
             }),
             "enable" => out.push(ControlDirective::SetHookEnabled {
                 pattern: arg,

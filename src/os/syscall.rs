@@ -423,7 +423,7 @@ where
         }
         SYS_MMAP => {
             // mmap(addr, length, prot, flags, fd, offset)
-            let hint = args[0];
+            let hint = crate::capture::untag_tbi(args[0]);
             let len = args[1];
             let perms = linux_prot_to_uc(args[2]);
             let fd = args[4] as i32;
@@ -460,25 +460,58 @@ where
             if uc.mem_map(addr, aligned_len, perms).is_err() {
                 return EINVAL;
             }
+            {
+                let (mem, _) = get_state(uc.get_data_mut());
+                let end = addr.saturating_add(aligned_len);
+                let mut p = addr;
+                while p < end {
+                    mem.record_external_mapped_page(p, perms, "[mmap]");
+                    p = p.saturating_add(crate::memory::PAGE_SIZE);
+                }
+            }
             if let Some(bytes) = file_bytes {
                 let _ = uc.mem_write(addr, &bytes);
             }
             addr as i64
         }
         SYS_MUNMAP => {
-            let aligned_addr = crate::memory::align_down(args[0], crate::memory::PAGE_SIZE);
+            let aligned_addr = crate::memory::align_down(
+                crate::capture::untag_tbi(args[0]),
+                crate::memory::PAGE_SIZE,
+            );
             let aligned_len = crate::memory::align_up(args[1], crate::memory::PAGE_SIZE);
-            if aligned_len > 0 && uc.mem_unmap(aligned_addr, aligned_len).is_err() {
-                return EINVAL;
+            if aligned_len > 0 {
+                if uc.mem_unmap(aligned_addr, aligned_len).is_err() {
+                    return EINVAL;
+                }
+                let (mem, _) = get_state(uc.get_data_mut());
+                let end = aligned_addr.saturating_add(aligned_len);
+                let mut p = aligned_addr;
+                while p < end {
+                    mem.remove_external_mapped_page(p);
+                    p = p.saturating_add(crate::memory::PAGE_SIZE);
+                }
             }
             0
         }
         SYS_MPROTECT => {
-            let aligned_addr = crate::memory::align_down(args[0], crate::memory::PAGE_SIZE);
+            let aligned_addr = crate::memory::align_down(
+                crate::capture::untag_tbi(args[0]),
+                crate::memory::PAGE_SIZE,
+            );
             let aligned_len = crate::memory::align_up(args[1], crate::memory::PAGE_SIZE);
             let perms = linux_prot_to_uc(args[2]);
-            if aligned_len > 0 && uc.mem_protect(aligned_addr, aligned_len, perms).is_err() {
-                return EINVAL;
+            if aligned_len > 0 {
+                if uc.mem_protect(aligned_addr, aligned_len, perms).is_err() {
+                    return EINVAL;
+                }
+                let (mem, _) = get_state(uc.get_data_mut());
+                let end = aligned_addr.saturating_add(aligned_len);
+                let mut p = aligned_addr;
+                while p < end {
+                    mem.update_vma_page_perms(p, perms);
+                    p = p.saturating_add(crate::memory::PAGE_SIZE);
+                }
             }
             0
         }

@@ -1,6 +1,6 @@
 [package]
 name = "runidbg-ffi"
-version = "0.7.0"
+version = "0.8.0-rc.1"
 edition = "2021"
 license = "MIT"
 description = "In-process C ABI FFI bridge exposing runidbg offline trace analysis to native macOS Swift GUI"

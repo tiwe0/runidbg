@@ -59,7 +59,9 @@ const MAX_CHUNK_UNCOMPRESSED: usize = 512 * 1024 * 1024; // 512 MiB 单块上限
 const MAX_TOTAL_UNCOMPRESSED: usize = 2 * 1024 * 1024 * 1024; // 2 GiB 跨块累计解压上限
 const MAX_CHUNKS: usize = 65_536;
 const MAX_EVENTS: usize = 4_000_000;
-const EVENT_RECORD_FLAGS_MASK: u32 = 0x7; // CLOCK(1) | JNI(2) | HOST_FS(4)
+/// `record_flags` 扩展标志：记录 `.rcap` 捕获回放元信息（返回哨兵与 TBI 支持）
+pub const EVENT_FLAG_CAPTURE_EXT: u32 = 1 << 3;
+const EVENT_RECORD_FLAGS_MASK: u32 = 0xF; // CLOCK(1) | JNI(2) | HOST_FS(4) | CAPTURE_EXT(8)
 const MAX_TOTAL_MAPPED_PAGES: usize = 1_048_576; // 4 GiB
 const MIN_GUEST_VA: u64 = 0x1_0000;
 const MAX_GUEST_VA: u64 = 0x0001_0000_0000_0000;
@@ -114,6 +116,22 @@ pub struct TapeCheckpointInfo {
     pub modules: Vec<String>,
 }
 
+/// 外部原生逃逸或真机捕获 SVC 的确定性时间旅行回放载荷（用于 `.rcap` -> `.rtape` 转换）。
+#[derive(Debug, Clone)]
+pub struct ExternalEscapeEvent {
+    pub insn: u64,
+    pub seq: u64,
+    pub target_pc: u64,
+    pub is_svc: bool,
+    pub terminate: bool,
+    pub ret_x: [u64; 9],
+    pub ret_q: [[u64; 2]; 8],
+    pub ret_nzcv: u64,
+    pub writes: Vec<(u64, Vec<u8>)>,
+    pub new_pages: Vec<crate::capture::CapturePage>,
+    pub vm_ops: Vec<crate::capture::CaptureVmOp>,
+}
+
 /// 二期时间旅行确定性回放事件（按 `(insn, seq)` 单调有序）
 #[derive(Debug, Clone)]
 pub enum ReplayEvent {
@@ -133,6 +151,8 @@ pub enum ReplayEvent {
         pc: u64,
         writes: Vec<(u64, Vec<u8>)>,
     },
+    /// 真机捕获 `.rcap` 转换而来的外部 NativeEscape / SVC 边界返回（含寄存器与内存补丁）
+    ExternalEscape(Box<ExternalEscapeEvent>),
 }
 
 /// 二期时间旅行确定性事件日志段（持久化在 `CHUNK_EVENT_LOG = 3`）
@@ -151,6 +171,10 @@ pub struct TapeEventLog {
     pub host_files: Vec<(String, Vec<u8>)>,
     /// 非确定性边界事件序列
     pub events: Vec<ReplayEvent>,
+    /// `.rcap` 转换磁带专用：真机返回哨兵地址（0 表示使用默认 `RET_MAGIC_ADDR`）
+    pub capture_return_sentinel: u64,
+    /// `.rcap` 转换磁带专用：是否启用 ARM64 TBI 顶字节标签共享页回放
+    pub capture_tbi: bool,
 }
 
 impl TapeEventLog {
@@ -162,7 +186,9 @@ impl TapeEventLog {
             match ev {
                 ReplayEvent::ClockRead { .. } => clock_events += 1,
                 ReplayEvent::JniCallback { .. } => jni_events += 1,
-                ReplayEvent::ExternalMemWrite { .. } => hook_events += 1,
+                ReplayEvent::ExternalMemWrite { .. } | ReplayEvent::ExternalEscape(_) => {
+                    hook_events += 1
+                }
             }
         }
         TapeTimelineInfo {
@@ -3173,12 +3199,87 @@ fn encode_event_log(out: &mut Vec<u8>, log: &TapeEventLog) -> EmuResult<()> {
                     }
                 }
             }
-            ReplayEvent::ExternalMemWrite { .. } => {
-                return Err(EmuError::Backend(
-                    "暂不支持编码 ExternalMemWrite 事件 (tag=3)".to_string(),
-                ));
+            ReplayEvent::ExternalMemWrite {
+                insn,
+                seq,
+                pc,
+                writes,
+            } => {
+                w.u8(3);
+                w.u64(*insn);
+                w.u64(*seq);
+                w.u64(*pc);
+                w.len_u32(writes.len())?;
+                for (addr, bytes) in writes {
+                    w.u64(*addr);
+                    w.bytes(bytes)?;
+                }
+            }
+            ReplayEvent::ExternalEscape(e) => {
+                w.u8(4);
+                w.u64(e.insn);
+                w.u64(e.seq);
+                w.u64(e.target_pc);
+                w.u8(u8::from(e.is_svc) | (u8::from(e.terminate) << 1));
+                for &v in &e.ret_x {
+                    w.u64(v);
+                }
+                for &[lo, hi] in &e.ret_q {
+                    w.u64(lo);
+                    w.u64(hi);
+                }
+                w.u64(e.ret_nzcv);
+                w.len_u32(e.writes.len())?;
+                for (addr, bytes) in &e.writes {
+                    w.u64(*addr);
+                    w.bytes(bytes)?;
+                }
+                w.len_u32(e.new_pages.len())?;
+                for page in &e.new_pages {
+                    w.u64(page.canonical_addr);
+                    w.u8(page.perms);
+                    w.bytes(&page.data)?;
+                }
+                w.len_u32(e.vm_ops.len())?;
+                for op in &e.vm_ops {
+                    match *op {
+                        crate::capture::CaptureVmOp::Mmap { addr, len, prot } => {
+                            w.u8(1);
+                            w.u64(addr);
+                            w.u64(len);
+                            w.u8(prot);
+                        }
+                        crate::capture::CaptureVmOp::Munmap { addr, len } => {
+                            w.u8(2);
+                            w.u64(addr);
+                            w.u64(len);
+                        }
+                        crate::capture::CaptureVmOp::Mprotect { addr, len, prot } => {
+                            w.u8(3);
+                            w.u64(addr);
+                            w.u64(len);
+                            w.u8(prot);
+                        }
+                        crate::capture::CaptureVmOp::Mremap {
+                            old_addr,
+                            old_len,
+                            new_addr,
+                            new_len,
+                        } => {
+                            w.u8(4);
+                            w.u64(old_addr);
+                            w.u64(old_len);
+                            w.u64(new_addr);
+                            w.u64(new_len);
+                        }
+                    }
+                }
             }
         }
+    }
+    if (log.record_flags & EVENT_FLAG_CAPTURE_EXT) != 0 {
+        w.u64(log.capture_return_sentinel);
+        w.u8(u8::from(log.capture_tbi));
     }
     Ok(())
 }
@@ -3231,6 +3332,7 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
     }
     let mut events = Vec::with_capacity(ev_cap);
     let mut prev_ev_key: Option<(u64, u64)> = None;
+    let mut cumulative_ext_pages: usize = 0;
     for _ in 0..ev_len {
         let ev = match r.u8()? {
             1 => ReplayEvent::ClockRead {
@@ -3333,9 +3435,199 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
                 }
             }
             3 => {
-                return Err(EmuError::Backend(
-                    "暂不支持回放 ExternalMemWrite 事件 (tag=3)".to_string(),
-                ));
+                let insn = r.u64()?;
+                let seq = r.u64()?;
+                let pc = r.u64()?;
+                let (w_len, w_cap) = r.read_count(12)?;
+                let mut writes = Vec::with_capacity(w_cap);
+                for _ in 0..w_len {
+                    let addr = r.u64()?;
+                    let bytes = r.bytes()?;
+                    writes.push((addr, bytes));
+                }
+                ReplayEvent::ExternalMemWrite {
+                    insn,
+                    seq,
+                    pc,
+                    writes,
+                }
+            }
+            4 => {
+                let insn = r.u64()?;
+                let seq = r.u64()?;
+                let target_pc = r.u64()?;
+                let esc_flags = r.u8()?;
+                if (esc_flags & !0x03) != 0 {
+                    return Err(EmuError::Backend(format!(
+                        "非法的 ExternalEscape 标志位: 0x{esc_flags:02x}"
+                    )));
+                }
+                let is_svc = (esc_flags & 0x01) != 0;
+                let terminate = (esc_flags & 0x02) != 0;
+                let mut ret_x = [0u64; 9];
+                for slot in &mut ret_x {
+                    *slot = r.u64()?;
+                }
+                let mut ret_q = [[0u64; 2]; 8];
+                for q in &mut ret_q {
+                    q[0] = r.u64()?;
+                    q[1] = r.u64()?;
+                }
+                let ret_nzcv = r.u64()?;
+                let check_va_range = |addr: u64, len: u64, label: &str| -> EmuResult<()> {
+                    let c = crate::capture::untag_tbi(addr);
+                    let end = c.checked_add(len).ok_or_else(|| {
+                        EmuError::Backend(format!("非法的 ExternalEscape {label} 地址溢出"))
+                    })?;
+                    if c < crate::capture::RCAP_MIN_VA
+                        || end > crate::capture::RCAP_MAX_CANONICAL_VA
+                    {
+                        return Err(EmuError::Backend(format!(
+                            "非法的 ExternalEscape {label} 地址范围: 0x{addr:016x} len=0x{len:x}"
+                        )));
+                    }
+                    Ok(())
+                };
+                let (w_len, w_cap) = r.read_count(12)?;
+                let mut writes = Vec::with_capacity(w_cap);
+                for _ in 0..w_len {
+                    let addr = r.u64()?;
+                    let bytes = r.bytes()?;
+                    if !bytes.is_empty() {
+                        check_va_range(addr, bytes.len() as u64, "write")?;
+                    }
+                    writes.push((addr, bytes));
+                }
+                let (np_len, np_cap) = r.read_count(13)?;
+                cumulative_ext_pages = cumulative_ext_pages.saturating_add(np_len);
+                if cumulative_ext_pages > MAX_TOTAL_MAPPED_PAGES {
+                    return Err(EmuError::Backend(format!(
+                        ".rtape ExternalEscape 累计页数超出安全上限: {cumulative_ext_pages} > {MAX_TOTAL_MAPPED_PAGES}"
+                    )));
+                }
+                let mut new_pages = Vec::with_capacity(np_cap);
+                for _ in 0..np_len {
+                    let canonical_addr = r.u64()?;
+                    let perms = r.u8()?;
+                    let data = r.bytes()?;
+                    validate_page_addr(canonical_addr, "ExternalEscape")?;
+                    if canonical_addr != crate::capture::untag_tbi(canonical_addr) {
+                        return Err(EmuError::Backend(format!(
+                            "非法的 ExternalEscape 页地址: 0x{canonical_addr:016x}"
+                        )));
+                    }
+                    if !data.is_empty() && data.len() != crate::capture::RCAP_PAGE_SIZE {
+                        return Err(EmuError::Backend(format!(
+                            "非法的 ExternalEscape 页长度: {}",
+                            data.len()
+                        )));
+                    }
+                    new_pages.push(crate::capture::CapturePage {
+                        canonical_addr,
+                        perms: perms & 0x7,
+                        is_shadow: false,
+                        data,
+                    });
+                }
+                let (vo_len, vo_cap) = r.read_count(17)?;
+                let mut vm_ops = Vec::with_capacity(vo_cap);
+                for _ in 0..vo_len {
+                    let op = match r.u8()? {
+                        1 => {
+                            let addr = r.u64()?;
+                            let len = r.u64()?;
+                            let prot = r.u8()?;
+                            if len > crate::capture::MAX_RCAP_VM_OP_LEN || prot > 7 {
+                                return Err(EmuError::Backend("非法的 ExternalEscape Mmap 参数".to_string()));
+                            }
+                            if len > 0 {
+                                check_va_range(addr, len, "Mmap")?;
+                                if prot != 0 {
+                                    let pages = (len.saturating_add(PAGE_SIZE - 1) / PAGE_SIZE) as usize;
+                                    cumulative_ext_pages = cumulative_ext_pages.saturating_add(pages);
+                                    if cumulative_ext_pages > MAX_TOTAL_MAPPED_PAGES {
+                                        return Err(EmuError::Backend(
+                                            ".rtape ExternalEscape Mmap 累计页数超出安全上限".to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                            crate::capture::CaptureVmOp::Mmap { addr, len, prot }
+                        }
+                        2 => {
+                            let addr = r.u64()?;
+                            let len = r.u64()?;
+                            if len > crate::capture::MAX_RCAP_VM_OP_LEN {
+                                return Err(EmuError::Backend("非法的 ExternalEscape Munmap 参数".to_string()));
+                            }
+                            if len > 0 {
+                                check_va_range(addr, len, "Munmap")?;
+                            }
+                            crate::capture::CaptureVmOp::Munmap { addr, len }
+                        }
+                        3 => {
+                            let addr = r.u64()?;
+                            let len = r.u64()?;
+                            let prot = r.u8()?;
+                            if len > crate::capture::MAX_RCAP_VM_OP_LEN || prot > 7 {
+                                return Err(EmuError::Backend("非法的 ExternalEscape Mprotect 参数".to_string()));
+                            }
+                            if len > 0 {
+                                check_va_range(addr, len, "Mprotect")?;
+                            }
+                            crate::capture::CaptureVmOp::Mprotect { addr, len, prot }
+                        }
+                        4 => {
+                            let old_addr = r.u64()?;
+                            let old_len = r.u64()?;
+                            let new_addr = r.u64()?;
+                            let new_len = r.u64()?;
+                            if old_len > crate::capture::MAX_RCAP_VM_OP_LEN
+                                || new_len > crate::capture::MAX_RCAP_VM_OP_LEN
+                            {
+                                return Err(EmuError::Backend("非法的 ExternalEscape Mremap 参数".to_string()));
+                            }
+                            if old_len > 0 {
+                                check_va_range(old_addr, old_len, "Mremap.old")?;
+                            }
+                            if new_len > 0 {
+                                check_va_range(new_addr, new_len, "Mremap.new")?;
+                                let pages = (new_len.saturating_add(PAGE_SIZE - 1) / PAGE_SIZE) as usize;
+                                cumulative_ext_pages = cumulative_ext_pages.saturating_add(pages);
+                                if cumulative_ext_pages > MAX_TOTAL_MAPPED_PAGES {
+                                    return Err(EmuError::Backend(
+                                        ".rtape ExternalEscape Mremap 累计页数超出安全上限".to_string(),
+                                    ));
+                                }
+                            }
+                            crate::capture::CaptureVmOp::Mremap {
+                                old_addr,
+                                old_len,
+                                new_addr,
+                                new_len,
+                            }
+                        }
+                        other => {
+                            return Err(EmuError::Backend(format!(
+                                "未知的 ExternalEscape CaptureVmOp tag: {other}"
+                            )));
+                        }
+                    };
+                    vm_ops.push(op);
+                }
+                ReplayEvent::ExternalEscape(Box::new(ExternalEscapeEvent {
+                    insn,
+                    seq,
+                    target_pc,
+                    is_svc,
+                    terminate,
+                    ret_x,
+                    ret_q,
+                    ret_nzcv,
+                    writes,
+                    new_pages,
+                    vm_ops,
+                }))
             }
             other => {
                 return Err(EmuError::Backend(format!(
@@ -3347,6 +3639,7 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
             ReplayEvent::ClockRead { insn, seq, .. }
             | ReplayEvent::JniCallback { insn, seq, .. }
             | ReplayEvent::ExternalMemWrite { insn, seq, .. } => (*insn, *seq),
+            ReplayEvent::ExternalEscape(e) => (e.insn, e.seq),
         };
         if ev_insn < start_insn || ev_insn > end_insn {
             return Err(EmuError::Backend(format!(
@@ -3387,6 +3680,12 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
         prev_kf = Some((kf_insn, ev_idx));
     }
 
+    let (capture_return_sentinel, capture_tbi) = if (record_flags & EVENT_FLAG_CAPTURE_EXT) != 0 {
+        (r.u64()?, r.u8()? != 0)
+    } else {
+        (0, false)
+    };
+
     Ok(TapeEventLog {
         timeline_version,
         start_insn,
@@ -3397,5 +3696,7 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
         keyframe_event_offsets,
         host_files,
         events,
+        capture_return_sentinel,
+        capture_tbi,
     })
 }

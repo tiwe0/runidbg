@@ -194,11 +194,20 @@ fn write_all_fd(fd: c_int, buf: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// 清洗文件名：仅保留安全 ASCII 字符，消除 `..` 与首尾点/下划线，彻底杜绝路径穿越与空字节注入
+/// 清洗文件名：仅保留安全 ASCII 字符，消除 `..` 与首尾点/下划线；
+/// 先剥离并保留 `.rtrace` / `.rcap` 扩展名再裁剪词干，彻底杜绝超长 `.rcap` 被截断后改写为 `.rtrace` 导致覆盖！
 pub fn sanitize_filename(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(128));
-    for ch in raw.chars() {
-        if out.len() >= 120 {
+    let (stem_raw, ext) = if let Some(s) = raw.strip_suffix(".rcap") {
+        (s, ".rcap")
+    } else if let Some(s) = raw.strip_suffix(".rtrace") {
+        (s, ".rtrace")
+    } else {
+        (raw, ".rtrace")
+    };
+    let max_stem = 120usize.saturating_sub(ext.len());
+    let mut out = String::with_capacity(stem_raw.len().min(max_stem));
+    for ch in stem_raw.chars() {
+        if out.len() >= max_stem {
             break;
         }
         if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
@@ -216,11 +225,9 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
     let cleaned = collapsed.trim_matches(|c| c == '.' || c == '_').to_string();
     if cleaned.is_empty() {
-        "trace.rtrace".to_string()
-    } else if cleaned.ends_with(".rtrace") {
-        cleaned
+        format!("trace{ext}")
     } else {
-        format!("{cleaned}.rtrace")
+        format!("{cleaned}{ext}")
     }
 }
 
@@ -968,7 +975,7 @@ unsafe fn jstring_to_rust(env: *mut c_void, jstr: *mut c_void) -> Option<String>
 unsafe fn harden_companion_client_fd(cfd: c_int) {
     let _ = libc::fcntl(cfd, libc::F_SETFD, libc::FD_CLOEXEC);
     let tv = libc::timeval {
-        tv_sec: 2,
+        tv_sec: 15,
         tv_usec: 0,
     };
     let _ = libc::setsockopt(
@@ -1356,70 +1363,109 @@ unsafe extern "C" fn on_post_app_specialize(
                     .join(", ");
                 format!(" absorbed=[{s}]")
             };
-            let mut written_via_ipc = false;
-            if let Ok(mut fd_guard) = companion_fd_arc.lock() {
-                if let Some(cfd) = *fd_guard {
-                    match ipc_client_write_rtrace(cfd, &filename, &ev.rtrace_bytes) {
-                        Ok(true) => {
-                            written_via_ipc = true;
-                            log_info(&format!(
-                                "saved trace via companion: {filename} (insns={} ext={} escapes={} svcs={} bytes={}){absorbed_log}",
-                                ev.info.idx_insns,
-                                ev.info.ext_events,
-                                ev.escapes,
-                                ev.svc_count,
-                                ev.rtrace_bytes.len()
-                            ));
-                        }
-                        Ok(false) => {
-                            log_warn(&format!(
-                                "companion rejected trace {filename}; falling back to app cache"
-                            ));
-                            libc::close(cfd);
-                            *fd_guard = None;
-                        }
-                        Err(err) => {
-                            log_warn(&format!(
-                                "companion IPC write failed ({err}); falling back to app cache"
-                            ));
-                            libc::close(cfd);
-                            *fd_guard = None;
+            let mut artifacts: Vec<(String, &[u8], bool)> = Vec::with_capacity(2);
+            if !ev.rtrace_bytes.is_empty() {
+                artifacts.push((filename.clone(), &ev.rtrace_bytes, true));
+            }
+            if let Some(ref rcap) = ev.rcap_bytes {
+                let rcap_name = filename
+                    .strip_suffix(".rtrace")
+                    .map(|s| format!("{s}.rcap"))
+                    .unwrap_or_else(|| format!("{filename}.rcap"));
+                artifacts.push((rcap_name, rcap.as_slice(), false));
+            }
+            for (art_name, art_bytes, is_trace) in artifacts {
+                let mut written_via_ipc = false;
+                if art_bytes.len() <= MAX_IPC_RTRACE_BYTES {
+                    if let Ok(mut fd_guard) = companion_fd_arc.lock() {
+                        if let Some(cfd) = *fd_guard {
+                            match ipc_client_write_rtrace(cfd, &art_name, art_bytes) {
+                                Ok(true) => {
+                                    written_via_ipc = true;
+                                    if is_trace {
+                                        log_info(&format!(
+                                            "saved trace via companion: {art_name} (insns={} ext={} escapes={} svcs={} bytes={}){absorbed_log}",
+                                            ev.info.idx_insns,
+                                            ev.info.ext_events,
+                                            ev.escapes,
+                                            ev.svc_count,
+                                            art_bytes.len()
+                                        ));
+                                    } else {
+                                        log_info(&format!(
+                                            "saved replay capture via companion: {art_name} (escapes={} svcs={} bytes={})",
+                                            ev.escapes,
+                                            ev.svc_count,
+                                            art_bytes.len()
+                                        ));
+                                    }
+                                }
+                                Ok(false) => {
+                                    log_warn(&format!(
+                                        "companion rejected artifact {art_name}; falling back to app cache"
+                                    ));
+                                    libc::close(cfd);
+                                    *fd_guard = None;
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                                    log_warn(&format!(
+                                        "artifact {art_name} skipped companion IPC ({err}); falling back to app cache"
+                                    ));
+                                }
+                                Err(err) => {
+                                    log_warn(&format!(
+                                        "companion IPC write failed ({err}); falling back to app cache"
+                                    ));
+                                    libc::close(cfd);
+                                    *fd_guard = None;
+                                }
+                            }
                         }
                     }
+                } else {
+                    log_warn(&format!(
+                        "artifact {art_name} ({} B) exceeds Companion IPC limit ({MAX_IPC_RTRACE_BYTES} B); writing to app cache fallback",
+                        art_bytes.len()
+                    ));
                 }
-            }
-            if !written_via_ipc {
-                if let Some(ref dir) = fallback_dir {
-                    if !fallback_announced.swap(true, Ordering::AcqRel) {
-                        let _ = write_rtrace_atomically(
+                if !written_via_ipc {
+                    if let Some(ref dir) = fallback_dir {
+                        if !fallback_announced.swap(true, Ordering::AcqRel) {
+                            let _ = write_rtrace_atomically(
+                                Path::new(dir),
+                                "latest_dir.txt",
+                                format!("{dir}\n").as_bytes(),
+                                0o700,
+                                0o600,
+                            );
+                            log_info(&format!(
+                                "[RUNIDBG_TRACE_DIR] {dir} (mode=app_cache_fallback pkg={proc_name})"
+                            ));
+                        }
+                        match write_rtrace_atomically(
                             Path::new(dir),
-                            "latest_dir.txt",
-                            format!("{dir}\n").as_bytes(),
+                            &art_name,
+                            art_bytes,
                             0o700,
                             0o600,
-                        );
-                        log_info(&format!(
-                            "[RUNIDBG_TRACE_DIR] {dir} (mode=app_cache_fallback pkg={proc_name})"
+                        ) {
+                            Ok(()) => {
+                                log_info(&format!(
+                                    "saved artifact to app cache fallback: {dir}/{art_name} ({} B){absorbed_log}",
+                                    art_bytes.len()
+                                ));
+                            }
+                            Err(err) => {
+                                log_warn(&format!(
+                                    "failed to save artifact {art_name} to fallback {dir}: {err}"
+                                ));
+                            }
+                        }
+                    } else {
+                        log_warn(&format!(
+                            "dropping artifact {art_name} ({} B): companion IPC failed and no fallback_dir available",
+                            art_bytes.len()
                         ));
-                    }
-                    match write_rtrace_atomically(
-                        Path::new(dir),
-                        &filename,
-                        &ev.rtrace_bytes,
-                        0o700,
-                        0o600,
-                    ) {
-                        Ok(()) => {
-                            log_info(&format!(
-                                "saved trace to app cache fallback: {dir}/{filename} ({} B){absorbed_log}",
-                                ev.rtrace_bytes.len()
-                            ));
-                        }
-                        Err(err) => {
-                            log_warn(&format!(
-                                "failed to save trace {filename} to fallback {dir}: {err}"
-                            ));
-                        }
                     }
                 }
             }

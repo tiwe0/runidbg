@@ -425,6 +425,35 @@ impl MemoryManager {
         Ok((start, end - start))
     }
 
+    /// 登记外部通过 `mem_map_ptr` 映射的 4 KiB 页（供 `.rcap` 真机快照复用 `/proc/self/maps` 与 `.rtape` 序列化）
+    pub(crate) fn record_external_mapped_page(
+        &mut self,
+        canonical_page: u64,
+        perms: Prot,
+        label: impl Into<String>,
+    ) {
+        let start = align_down(canonical_page, PAGE_SIZE);
+        let end = start.saturating_add(PAGE_SIZE);
+        self.mapped_pages.insert(start);
+        self.record_vma(VmaRegion {
+            start,
+            end,
+            perms,
+            label: label.into(),
+            file_offset: 0,
+        });
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+
+    /// 移除外部登记的 4 KiB 页元数据
+    pub(crate) fn remove_external_mapped_page(&mut self, canonical_page: u64) {
+        let start = align_down(canonical_page, PAGE_SIZE);
+        let end = start.saturating_add(PAGE_SIZE);
+        self.mapped_pages.remove(&start);
+        self.remove_vma_range(start, end);
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+
     /// 模拟 Linux `mmap`：当 `hint_addr == 0` 时从匿名映射池自动分配空闲区间
     pub fn mmap<B: CpuBackend + ?Sized>(
         &mut self,
@@ -453,6 +482,18 @@ impl MemoryManager {
 
         self.map_labeled(uc, target_addr, aligned_size, perms, label, file_offset)?;
         Ok(target_addr)
+    }
+
+    /// 将 `mmap_cursor` 回绕至 `[MMAP_BASE, MMAP_LIMIT)` 中当前实际已映射页的最高水位（无残留页时回到 `MMAP_BASE`），
+    /// 避免多次 `reset_capture()` 后重复 HLE `mmap` 导致地址漂移与 128 MiB 区间耗尽。
+    pub(crate) fn reset_mmap_cursor_to_mapped_watermark(&mut self) {
+        let mut max_end = MMAP_BASE;
+        for r in self.regions.values() {
+            if r.end > MMAP_BASE && r.start < MMAP_LIMIT {
+                max_end = max_end.max(r.end.min(MMAP_LIMIT));
+            }
+        }
+        self.mmap_cursor = align_up(max_end, PAGE_SIZE).clamp(MMAP_BASE, MMAP_LIMIT);
     }
 
     /// 模拟 Linux `munmap`：解除指定页范围映射并清理 VMA 元数据
@@ -580,6 +621,56 @@ impl MemoryManager {
     fn record_vma(&mut self, new_vma: VmaRegion) {
         self.remove_vma_range(new_vma.start, new_vma.end);
         self.regions.insert(new_vma.start, new_vma);
+    }
+
+    /// 将单个共享 4KB 页在 VMA 表中拆分并精确覆写权限（供 `.rcap` `mprotect` / 写升级同步 VMA 元数据）
+    pub(crate) fn update_vma_page_perms(&mut self, page_start: u64, new_perms: Prot) {
+        let page_start = align_down(page_start, PAGE_SIZE);
+        let page_end = page_start + PAGE_SIZE;
+        let overlapping: Vec<VmaRegion> = self
+            .regions
+            .values()
+            .filter(|r| r.start < page_end && r.end > page_start)
+            .cloned()
+            .collect();
+        for r in overlapping {
+            if r.perms == new_perms {
+                continue;
+            }
+            self.regions.remove(&r.start);
+            if r.start < page_start {
+                self.regions.insert(
+                    r.start,
+                    VmaRegion {
+                        end: page_start,
+                        ..r.clone()
+                    },
+                );
+            }
+            let mid_start = r.start.max(page_start);
+            let mid_end = r.end.min(page_end);
+            self.regions.insert(
+                mid_start,
+                VmaRegion {
+                    start: mid_start,
+                    end: mid_end,
+                    perms: new_perms,
+                    label: r.label.clone(),
+                    file_offset: r.file_offset + (mid_start - r.start),
+                },
+            );
+            if r.end > page_end {
+                self.regions.insert(
+                    page_end,
+                    VmaRegion {
+                        start: page_end,
+                        file_offset: r.file_offset + (page_end - r.start),
+                        ..r
+                    },
+                );
+            }
+        }
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
     }
 
     /// 将单个共享 4KB 页在 VMA 表中拆分并合并权限（确保相邻 ELF PT_LOAD 共享页权限在快照/磁带中不降级）

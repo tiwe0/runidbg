@@ -198,7 +198,7 @@ interface CpuContext {
   /** 精确无损读取 64 位寄存器为 `bigint`（`regBigInt` 的简写别名） */
   reg64(name: string): bigint;
   regBigInt(name: string): bigint;
-  setReg(name: string, value: number | bigint): void;
+  setReg(name: string, value: number | bigint | string): void;
   args(count?: number): number[];
   stop(): void;
 }
@@ -213,8 +213,10 @@ interface RegsNamespace {
   /** 精确无损读取 64 位寄存器为 `bigint`（`getBigInt` 的简写别名） */
   get64(name: string): bigint;
   getBigInt(name: string): bigint;
-  set(name: string, value: number | bigint): void;
+  set(name: string, value: number | bigint | string): void;
   dump(): Record<string, number>;
+  /** 精确无损以 `"0x..."` 十六进制字符串导出全部寄存器（保留 TBI 64 位高位标签） */
+  dumpHex(): Record<string, string>;
 }
 
 interface HookNamespace {
@@ -240,7 +242,7 @@ interface HookNamespace {
    */
   code(
     addrOrRange: number | bigint | [number | bigint, number | bigint],
-    fn: (ctx: CpuContext, pc: number, size: number) => void,
+    fn: (ctx: CpuContext, pc: number | bigint, size: number) => void,
     options?: CodeHookOptions
   ): HookHandle;
   /**
@@ -340,6 +342,8 @@ interface JniMethodInfo {
 
 interface JniObjectInfo {
   readonly ref: number;
+  readonly refBigInt: bigint;
+  readonly refHex: string;
   readonly className: string;
   readonly kind: string;
 }
@@ -349,6 +353,8 @@ interface JniTraceEvent {
   readonly op: string;
   readonly className: string;
   readonly targetRef: number;
+  readonly targetRefBigInt: bigint;
+  readonly targetRefHex: string;
   readonly member: string;
   readonly sig: string;
   readonly args: string[];
@@ -435,7 +441,7 @@ interface JniNamespace {
   newStringArray(items: string[]): number;
   getStringArray(ref: number | bigint): Array<string | null> | null;
   newObjectArray(refs: Array<number | bigint>): number;
-  getObjectArray(ref: number | bigint): number[] | null;
+  getObjectArray(ref: number | bigint): Array<number | bigint> | null;
   getString(ref: number | bigint): string | null;
   getBytes(ref: number | bigint): Uint8Array | null;
   /** 读取 `[C` (`jcharArray`, UTF-16) 内容（TypedArray 视图，支持在 Hook 回调内重入） */
@@ -472,6 +478,20 @@ interface JniNamespace {
   listMethods(): JniMethodInfo[];
   /** 按 `jobject` / `jclass` 句柄反查真实类名与对象类型（支持在 Hook 回调内调用；未知返回 `null`） */
   describeObject(ref: number | bigint): JniObjectInfo | null;
+  /** 将真机捕获的原始 64-bit ART 句柄绑定到桌面 `JniVm` 对象（支持 string / TypedArray / `{ className, fields? }`），用于 Hybrid What-If 改参 */
+  bindHandle(
+    handle: number | bigint | string,
+    value:
+      | string
+      | Uint8Array
+      | Int8Array
+      | Uint16Array
+      | Int32Array
+      | BigInt64Array
+      | Float32Array
+      | Float64Array
+      | { className: string; fields?: Record<string, unknown> }
+  ): bigint;
   /** 结构化 JNI 事件追踪与实时订阅（默认关闭，零开销，无需硬编码虚表槽位） */
   readonly trace: JniTraceNamespace;
   pushLocalFrame(): void;
@@ -523,7 +543,7 @@ interface MemNamespace {
   writeU32(addr: number | bigint, value: number): void;
   readU64(addr: number | bigint): bigint;
   writeU64(addr: number | bigint, value: number | bigint): void;
-  scan(start: number | bigint, len: number, pattern: string): number[];
+  scan(start: number | bigint, len: number, pattern: string): Array<number | bigint>;
   patch(addr: number | bigint, bytes: Uint8Array): number;
   nop(addr: number | bigint, count?: number): number;
   ret(addr: number | bigint, retval?: number | bigint): number;
@@ -896,6 +916,14 @@ interface EmuHandle {
   checkpointTape(path: string, label?: string): TapeCheckpointInfo;
   /** 将当前实例快进或倒带至 `.rtape` 磁带中的指定检查点（序号 / 书签名 / `"latest"`） */
   seekTape(path: string, checkpoint?: number | string): TapeCheckpointInfo;
+  /** 从当前 `.rcap` 真机捕获现场恢复执行至返回哨兵（不覆盖 SP/X0..X7/X18/TPIDR_EL0） */
+  resume(options?: CaptureResumeOptions): CaptureResumeResult;
+  /** 毫秒级复位到 `.rcap` 捕获入口现场（原地还原所有 4KB 页与入口寄存器），便于循环改参重跑 */
+  resetCapture(): void;
+  /** 返回当前 `.rcap` 回放/重跑统计信息（未加载 `.rcap` 时返回 `null`） */
+  captureStats(): CaptureReplayStats | null;
+  /** 加载 `.rcap` 时附加的捕获摘要 */
+  readonly captureSummary?: CaptureSummary;
   /** 二期指令级时间旅行录制控制器（仅 Unicorn 后端可用） */
   readonly record: RecordNamespace;
   /** 打印/查询当前 guest 堆布局指纹与关键分配点（`emu.mem.heapLayout()` 的便捷别名） */
@@ -1557,6 +1585,90 @@ declare namespace Trace {
   ): TraceArchiveUnpackResult;
 }
 
+type CaptureReplayMode = "deterministic" | "hybrid" | "whatif";
+type CaptureEscapeRoute = "replay" | "hle" | "vm" | "hybrid" | "vfs";
+
+interface CaptureEscapePolicy {
+  libc?: CaptureEscapeRoute;
+  zlib?: CaptureEscapeRoute;
+  jni?: CaptureEscapeRoute;
+  svc?: CaptureEscapeRoute;
+  defaultExternal?: CaptureEscapeRoute;
+  symbols?: Record<string, CaptureEscapeRoute>;
+}
+
+interface LoadCaptureOptions
+  extends Omit<EmuOptions, "backend" | "searchPaths" | "hleAccel" | "heapSize"> {
+  mode?: CaptureReplayMode;
+  escapePolicy?: CaptureEscapePolicy;
+}
+
+interface CaptureResumeOptions {
+  maxInstructions?: number;
+  verifyExit?: boolean;
+  verify?: boolean;
+}
+
+interface CaptureSummary {
+  readonly packageName: string;
+  readonly hookName: string;
+  readonly entryPc: bigint;
+  readonly entryPcHex: string;
+  readonly returnSentinel: bigint;
+  readonly returnSentinelHex: string;
+  readonly entrySp: bigint;
+  readonly entrySpHex: string;
+  readonly osPageSize: number;
+  readonly mteEnabled: boolean;
+  readonly terminatedReason: string;
+  readonly hasExitState: boolean;
+  readonly exitX0: bigint | null;
+  readonly exitX0Hex: string | null;
+  readonly exitInsnCount: number | null;
+  readonly moduleCount: number;
+  readonly emulatedModules: string[];
+  readonly initialPages: number;
+  readonly nonZeroPages: number;
+  readonly tbiAliases: number;
+  readonly hasJniMeta: boolean;
+  readonly jniVtableSlots: number;
+  readonly totalEvents: number;
+  readonly escapes: number;
+  readonly jniEscapes: number;
+  readonly svcs: number;
+  readonly memPatches: number;
+}
+
+interface CaptureReplayStats {
+  readonly totalInsns: number;
+  readonly replayedEscapes: number;
+  readonly hleEscapes: number;
+  readonly jniVmEscapes: number;
+  readonly jniFallbackEscapes: number;
+  readonly svcReplayed: number;
+  readonly svcVfs: number;
+  readonly tbiAliasesMapped: number;
+  readonly divergences: string[];
+}
+
+interface CaptureVerifyReport {
+  readonly matched: boolean;
+  readonly mismatches: string[];
+}
+
+interface CaptureResumeResult {
+  readonly x0: number;
+  readonly x0BigInt: bigint;
+  readonly x0Hex: string;
+  readonly pc: bigint;
+  readonly pcHex: string;
+  readonly sp: bigint;
+  readonly spHex: string;
+  readonly nzcv: number;
+  readonly stats: CaptureReplayStats;
+  readonly verify: CaptureVerifyReport | null;
+}
+
 declare namespace Emu {
   /** 返回当前构建在当前操作系统上默认编译启用的执行后端列表 */
   function backends(): Array<"unicorn" | "dynarmic" | "kvm" | "hypervisor">;
@@ -1573,6 +1685,10 @@ declare namespace Emu {
   function loadTape(path: string, options?: LoadTapeOptions): EmuHandle;
   /** 读取 `.rtape` 磁带文件摘要与全部检查点时间线 */
   function inspectTape(path: string): TapeSummary;
+  /** 读取 `.rcap` 真机快照捕获文件摘要 */
+  function inspectCapture(path: string): CaptureSummary;
+  /** 从 `.rcap` 真机捕获构建桌面 1:1 回放或 What-If 改参重跑实例 */
+  function loadCapture(path: string, options?: LoadCaptureOptions): EmuHandle;
   /** 打开含二期时间旅行事件日志的 `.rtape` 磁带，进行指令级 seek / 单步回退 / 反向内存观察点追踪 */
   function openTimeTravel(path: string): TimeTravelHandle;
 }

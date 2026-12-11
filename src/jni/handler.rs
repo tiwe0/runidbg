@@ -59,6 +59,11 @@ pub struct JniContext<'a> {
 /// 使用方只需实现关心的业务类方法（如签名校验、设备指纹、加密密钥获取），
 /// 未覆盖的通用 Android/JDK 方法将自动回落到内置默认实现。
 pub trait JniHandler {
+    /// 查询该处理器是否对指定类（斜杠或点分隔类名）注册了显式 Hook（用于 `.rcap` Hybrid JNI `FindClass` 分流）
+    fn has_class_hook(&self, _class_name: &str) -> bool {
+        false
+    }
+
     fn find_class(&mut self, ctx: &mut JniContext<'_>, name: &str) -> JObjectRef {
         ctx.objects.find_or_create_class(name)
     }

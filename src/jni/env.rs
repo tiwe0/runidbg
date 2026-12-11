@@ -609,6 +609,14 @@ impl JniVm {
         Ok(())
     }
 
+    pub(crate) fn has_utf_or_array_buffer(&self, ptr: u64) -> bool {
+        self.utf_buffers.contains_key(&ptr) || self.array_buffers.contains_key(&ptr)
+    }
+
+    pub(crate) fn has_method_or_field_id(&self, id: u64) -> bool {
+        self.methods.contains_key(&id) || self.fields.contains_key(&id)
+    }
+
     /// 按目标后端重写 `JavaVM*` 与 `JNIEnv*` 全部跳板槽位指令（`RET` 或 `SVC #0x1002`）
     pub(crate) fn rewrite_trampolines_for_backend<B: CpuBackend + ?Sized>(
         &self,
@@ -629,6 +637,38 @@ impl JniVm {
             mem.write_u32(uc, tramp, tramp_insn)?;
         }
         Ok(())
+    }
+
+    /// 清除 `.rcap` What-If 单次执行残留的未捕获 JNI 异常（释放其 GlobalRef）、排空泄漏的 `local_frames`
+    /// 并同步回收已销毁对象遗留的 `utf_buffers`/`array_buffers`（保留用户预置的 `bindHandle` 对象、静态字段与 Hook）
+    pub(crate) fn reset_capture_transient_state(&mut self, mem: &mut MemoryManager) {
+        let old_exc = std::mem::replace(&mut self.pending_exception, JObjectRef::NULL);
+        if !old_exc.is_null() {
+            self.objects.delete_global(old_exc);
+        }
+        self.objects.drain_local_frames();
+        let orphan_utf: Vec<u64> = self
+            .utf_buffers
+            .iter()
+            .filter_map(|(&addr, &obj_ref)| {
+                self.objects.get(obj_ref).is_none().then_some(addr)
+            })
+            .collect();
+        for addr in orphan_utf {
+            self.utf_buffers.remove(&addr);
+            mem.free_heap(addr);
+        }
+        let orphan_arr: Vec<u64> = self
+            .array_buffers
+            .iter()
+            .filter_map(|(&addr, &(obj_ref, _))| {
+                self.objects.get(obj_ref).is_none().then_some(addr)
+            })
+            .collect();
+        for addr in orphan_arr {
+            self.array_buffers.remove(&addr);
+            mem.free_heap(addr);
+        }
     }
 
     pub(crate) fn export_tape_state(&self) -> JniTapeState {
@@ -739,6 +779,11 @@ impl JniVm {
     /// 替换并返回旧的 `JniHandler`（供二期时间旅行录制/回放包装或还原原业务回调）
     pub fn swap_handler(&mut self, handler: Box<dyn JniHandler>) -> Box<dyn JniHandler> {
         std::mem::replace(&mut self.handler, handler)
+    }
+
+    /// 查询业务 `JniHandler` 是否对指定类注册了显式 Hook（用于 `.rcap` Hybrid JNI `FindClass` 分流）
+    pub fn has_class_hook(&self, class_name: &str) -> bool {
+        self.handler.has_class_hook(class_name)
     }
 
     /// 查询通过 `RegisterNatives` 动态注册的本地方法
@@ -1041,8 +1086,29 @@ where
     let _ = uc.reg_write(RegisterARM64::X0, ret as i64 as u64);
 }
 
+/// 按槽位号直接分派 `JNIEnv` 方法（同步时钟上下文，供桌面真机捕获 Hybrid JNI 路由复用）
+pub(crate) fn dispatch_jni_env_with_clock<B, D, F>(uc: &mut B, env_slot: usize, get_state: &mut F)
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut JniVm, &mut MemoryManager, &mut crate::os::VirtualFs),
+{
+    if let Some((mono, real, uptime)) = maybe_sample_jni_clock_for_slot(uc, env_slot, get_state) {
+        crate::jni::handler::with_jni_clock_snapshot(mono, real, uptime, || {
+            dispatch_jni_env(uc, env_slot, &mut |d| {
+                let (vm, mem, _) = get_state(d);
+                (vm, mem)
+            });
+        });
+    } else {
+        dispatch_jni_env(uc, env_slot, &mut |d| {
+            let (vm, mem, _) = get_state(d);
+            (vm, mem)
+        });
+    }
+}
+
 /// 分派 `JNIEnv` (`JNINativeInterface`) 方法
-fn dispatch_jni_env<B, D, F>(uc: &mut B, slot: usize, get_state: &mut F)
+pub(crate) fn dispatch_jni_env<B, D, F>(uc: &mut B, slot: usize, get_state: &mut F)
 where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut JniVm, &mut MemoryManager),

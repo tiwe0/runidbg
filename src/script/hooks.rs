@@ -267,8 +267,8 @@ fn make_cpu_ctx<'js>(ctx: &Ctx<'js>, emu_id: usize) -> rquickjs::Result<Value<'j
     factory.call((emu_id,))
 }
 
-/// 将 JS 返回值转换为 u64（支持 number / bigint / boolean）
-fn js_val_to_u64_opt(val: &Value<'_>) -> Option<u64> {
+/// 将 JS 返回值转换为 u64（支持 number / bigint [0, u64::MAX] 及负数 / boolean）
+fn js_val_to_u64_opt<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Option<u64> {
     if val.is_undefined() || val.is_null() {
         return None;
     }
@@ -278,9 +278,17 @@ fn js_val_to_u64_opt(val: &Value<'_>) -> Option<u64> {
     if let Some(n) = val.as_number() {
         return Some(n as i64 as u64);
     }
-    if let Some(bi) = val.as_big_int() {
-        if let Ok(v) = bi.clone().to_i64() {
-            return Some(v as u64);
+    if val.as_big_int().is_some() {
+        if let Ok(str_fn) = ctx.globals().get::<_, Function>("String") {
+            if let Ok(s) = str_fn.call::<_, String>((val.clone(),)) {
+                if s.starts_with('-') {
+                    if let Ok(v) = s.parse::<i64>() {
+                        return Some(v as u64);
+                    }
+                } else if let Ok(v) = s.parse::<u64>() {
+                    return Some(v);
+                }
+            }
         }
     }
     if let Some(b) = val.as_bool() {
@@ -305,6 +313,8 @@ struct AttachState {
 
 struct CodeHookRecord {
     uc_id: UcHookId,
+    begin: u64,
+    end: u64,
     callback: Rc<RefCell<Option<Persistent<Function<'static>>>>>,
 }
 
@@ -314,9 +324,10 @@ struct MemHookRecord {
 }
 
 struct ReplaceHookRecord {
-    uc_id: UcHookId,
+    uc_id: Option<UcHookId>,
     addr: u64,
     orig_insn: [u8; 4],
+    external_capture: bool,
     callback: Rc<RefCell<Option<Persistent<Function<'static>>>>>,
 }
 
@@ -326,11 +337,22 @@ struct AttachHookRecord {
     state: Rc<RefCell<AttachState>>,
 }
 
-/// 按页粒度刷新 Unicorn JIT 翻译块缓存，确保动态挂/卸 Hook 与热补丁立即生效
+/// 按页粒度刷新 Unicorn JIT 翻译块缓存（含 `.rcap` TBI 顶字节标签别名），确保动态挂/卸 Hook 与热补丁立即生效
 fn flush_tb_page(uc: &mut Unicorn<'_, EmuState>, begin: u64, end: u64) {
     let page_start = begin & !0xFFF;
     let page_end = (end.saturating_add(4).saturating_add(0xFFF)) & !0xFFF;
-    let _ = uc.ctl_remove_cache(page_start, page_end.max(page_start.saturating_add(0x1000)));
+    let range_end = page_end.max(page_start.saturating_add(0x1000));
+    let _ = uc.ctl_remove_cache(page_start, range_end);
+    if uc.get_data().capture_replay.is_some() {
+        let c_start = crate::capture::align_down_4k(crate::capture::untag_tbi(begin));
+        let c_end = crate::capture::align_down_4k(crate::capture::untag_tbi(end.saturating_add(4)))
+            .saturating_add(0x1000);
+        let mut p = c_start;
+        while p < c_end {
+            crate::capture_replay::CaptureReplayState::flush_page_tb_with_aliases(uc, p);
+            p = p.saturating_add(0x1000);
+        }
+    }
 }
 
 /// 通配 Syscall 拦截键（拦截全部系统调用）
@@ -421,20 +443,29 @@ impl JsNativeHookTable {
                 let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
                 if let (Ok(func), Ok(cpu_ctx)) = (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
                 {
-                    if let Err(err) = func.call::<_, Value<'_>>((cpu_ctx, addr as f64, size)) {
+                    let pc_val = if addr > 9_007_199_254_740_991 {
+                        rquickjs::BigInt::from_u64(js_ctx.clone(), addr)
+                            .map(|b| b.into_value())
+                            .unwrap_or_else(|_| Value::new_number(js_ctx.clone(), addr as f64))
+                    } else {
+                        Value::new_number(js_ctx.clone(), addr as f64)
+                    };
+                    if let Err(err) = func.call::<_, Value<'_>>((cpu_ctx, pc_val, size)) {
                         let detail = format_js_error(&js_ctx, err);
                         eprintln!("[JS CODE HOOK ERROR] @0x{addr:x}: {detail}");
                     }
                 }
             })
             .map_err(|e| anyhow::anyhow!("add_code_hook 失败: {e:?}"))?;
-        let _ = uc.ctl_remove_cache(begin, end.saturating_add(4));
+        flush_tb_page(uc, begin, end);
 
         let id = self.alloc_id();
         self.code_hooks.insert(
             id,
             CodeHookRecord {
                 uc_id,
+                begin,
+                end,
                 callback: cb_cell,
             },
         );
@@ -463,7 +494,15 @@ impl JsNativeHookTable {
             (false, false) => bail!("mem hook 至少需要启用 read 或 write"),
         };
 
-        let is_unmapped = !uc.get_data().mem.has_any_mapped_page_in(begin, end);
+        let is_unmapped = {
+            let st = uc.get_data();
+            let direct = st.mem.has_any_mapped_page_in(begin, end);
+            let tbi_canon = st.capture_replay.is_some()
+                && st
+                    .mem
+                    .has_any_mapped_page_in(crate::capture::untag_tbi(begin), crate::capture::untag_tbi(end));
+            !(direct || tbi_canon)
+        };
         if is_unmapped {
             tracing::warn!(
                 target: "runidbg::hook",
@@ -593,11 +632,67 @@ impl JsNativeHookTable {
         addr: u64,
         callback: Persistent<Function<'static>>,
     ) -> Result<usize> {
+        use crate::backend::CpuBackend;
+        let is_external_capture = uc
+            .get_data()
+            .capture_replay
+            .as_ref()
+            .is_some_and(|cap| !cap.is_emulated_code_addr(crate::capture::untag_tbi(addr)));
+        if is_external_capture {
+            // `.rcap` 外部逃逸 PC（无论未映射还是仅映射为 READ 数据页）：绝不改写页内字节或映射 4KB 哑页，
+            // 而是按精确 PC + hook_id 注册到 CaptureReplayState::external_replace_hooks，detach/resetCapture 均精确隔离。
+            let cb_cell = Rc::new(RefCell::new(Some(callback)));
+            let cb_ref = Rc::clone(&cb_cell);
+            let ext_cb: crate::capture_replay::ExternalReplaceCallback =
+                Rc::new(move |uc, pc| {
+                    let Some(raw_ctx) = current_js_ctx() else {
+                        return;
+                    };
+                    let pfn = match cb_ref.borrow().clone() {
+                        Some(f) => f,
+                        None => return,
+                    };
+                    let _uc_guard = ActiveUcGuard::enter(uc);
+                    // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
+                    let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
+                    if let (Ok(func), Ok(cpu_ctx)) =
+                        (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
+                    {
+                        match func.call::<_, Value<'_>>((cpu_ctx,)) {
+                            Ok(ret) => {
+                                if let Some(v) = js_val_to_u64_opt(&js_ctx, &ret) {
+                                    let _ = uc.reg_write(RegisterARM64::X0, v);
+                                }
+                            }
+                            Err(err) => {
+                                let detail = format_js_error(&js_ctx, err);
+                                eprintln!("[JS REPLACE HOOK ERROR] @0x{pc:x}: {detail}");
+                            }
+                        }
+                    }
+                });
+            let id = self.alloc_id();
+            if let Some(cap) = uc.get_data_mut().capture_replay.as_mut() {
+                cap.set_external_replace_hook(addr, id, ext_cb);
+            }
+            self.replace_hooks.insert(
+                id,
+                ReplaceHookRecord {
+                    uc_id: None,
+                    addr,
+                    orig_insn: [0u8; 4],
+                    external_capture: true,
+                    callback: cb_cell,
+                },
+            );
+            return Ok(id);
+        }
         let mut orig_insn = [0u8; 4];
-        uc.mem_read(addr, &mut orig_insn)
-            .map_err(|e| anyhow::anyhow!("replace 读取原指令失败 @0x{addr:x}: {e:?}"))?;
+        if CpuBackend::mem_read(uc, addr, &mut orig_insn).is_err() {
+            return Err(anyhow::anyhow!("replace 读取原指令失败 @0x{addr:x}: 未映射内存"));
+        }
         let ret_insn = 0xd65f_03c0_u32.to_le_bytes();
-        uc.mem_write(addr, &ret_insn)
+        CpuBackend::mem_write(uc, addr, &ret_insn)
             .map_err(|e| anyhow::anyhow!("replace 写入 RET 失败 @0x{addr:x}: {e:?}"))?;
 
         let cb_cell = Rc::new(RefCell::new(Some(callback)));
@@ -619,7 +714,7 @@ impl JsNativeHookTable {
                 {
                     match func.call::<_, Value<'_>>((cpu_ctx,)) {
                         Ok(ret) => {
-                            if let Some(v) = js_val_to_u64_opt(&ret) {
+                            if let Some(v) = js_val_to_u64_opt(&js_ctx, &ret) {
                                 let _ = uc.reg_write(RegisterARM64::X0, v);
                             }
                         }
@@ -637,9 +732,10 @@ impl JsNativeHookTable {
         self.replace_hooks.insert(
             id,
             ReplaceHookRecord {
-                uc_id,
+                uc_id: Some(uc_id),
                 addr,
                 orig_insn,
+                external_capture: false,
                 callback: cb_cell,
             },
         );
@@ -655,8 +751,15 @@ impl JsNativeHookTable {
         on_enter: Option<Persistent<Function<'static>>>,
         on_leave: Option<Persistent<Function<'static>>>,
     ) -> Result<usize> {
+        if let Some(cap) = uc.get_data().capture_replay.as_ref() {
+            if !cap.is_emulated_code_addr(crate::capture::untag_tbi(addr)) {
+                bail!(
+                    "hook.attach 仅支持模拟模块内的可执行指令地址（@0x{addr:x} 属于 `.rcap` 外部逃逸目标，请改用 emu.hook.replace）"
+                );
+            }
+        }
         let mut probe = [0u8; 4];
-        uc.mem_read(addr, &mut probe).map_err(|e| {
+        crate::backend::CpuBackend::mem_read(uc, addr, &mut probe).map_err(|e| {
             anyhow::anyhow!(
                 "hook.attach 目标地址未映射或不可读 @0x{addr:x} ({e:?})，请确认模块基址或先 load"
             )
@@ -704,6 +807,15 @@ impl JsNativeHookTable {
                 }
 
                 if has_leave && lr != 0 {
+                    let cap_sentinel = uc
+                        .get_data()
+                        .capture_replay
+                        .as_ref()
+                        .map(|c| c.archive.meta.return_sentinel)
+                        .filter(|&s| s != 0);
+                    let lr_canon = crate::capture::untag_tbi(lr);
+                    let is_return_sentinel = lr_canon == crate::cpu::RET_MAGIC_ADDR
+                        || cap_sentinel.is_some_and(|s| lr_canon == s);
                     let persistent_this = Persistent::save(&js_ctx, this_obj);
                     let need_lr_hook = {
                         let mut st = state_ref.borrow_mut();
@@ -712,7 +824,7 @@ impl JsNativeHookTable {
                             sp,
                             this_obj: persistent_this,
                         });
-                        lr != crate::cpu::RET_MAGIC_ADDR && !st.lr_hooks.contains_key(&lr)
+                        !is_return_sentinel && !st.lr_hooks.contains_key(&lr)
                     };
 
                     if need_lr_hook {
@@ -798,6 +910,12 @@ impl JsNativeHookTable {
         let Some(raw_ctx) = current_js_ctx() else {
             return;
         };
+        let cap_sentinel = uc
+            .get_data()
+            .capture_replay
+            .as_ref()
+            .map(|c| c.archive.meta.return_sentinel)
+            .filter(|&s| s != 0);
         let mut pending = Vec::new();
         {
             let tbl = table.borrow();
@@ -806,7 +924,10 @@ impl JsNativeHookTable {
                 let mut idx = st.frames.len();
                 while idx > 0 {
                     idx -= 1;
-                    if st.frames[idx].lr == crate::cpu::RET_MAGIC_ADDR {
+                    let f_lr = crate::capture::untag_tbi(st.frames[idx].lr);
+                    if f_lr == crate::cpu::RET_MAGIC_ADDR
+                        || cap_sentinel.is_some_and(|s| f_lr == s)
+                    {
                         let frame = st.frames.remove(idx);
                         if let Some(leave_fn) = st.on_leave.clone() {
                             pending.push((frame, leave_fn));
@@ -848,27 +969,37 @@ impl JsNativeHookTable {
     ) -> usize {
         if !self.syscall_wired {
             let map_ref = Rc::clone(&self.syscall_hooks);
-            uc.get_data_mut().syscall_interceptor = Some(Box::new(move |uc, sys_nr, _args| {
+            let mut prev = uc.get_data_mut().syscall_interceptor.take();
+            uc.get_data_mut().syscall_interceptor = Some(Box::new(move |uc, sys_nr, args| {
                 let pfn = {
                     let map = map_ref.borrow();
                     map.get(&sys_nr)
                         .or_else(|| map.get(&SYSCALL_WILDCARD))
                         .map(|(_, f)| f.clone())
-                }?;
-                let raw_ctx = current_js_ctx()?;
-                let _uc_guard = ActiveUcGuard::enter(uc);
-                // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 有效
-                let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
-                let func = pfn.restore(&js_ctx).ok()?;
-                let cpu_ctx = make_cpu_ctx(&js_ctx, emu_id).ok()?;
-                match func.call::<_, Value<'_>>((cpu_ctx, sys_nr as f64)) {
-                    Ok(ret) => js_val_to_u64_opt(&ret),
-                    Err(err) => {
-                        let detail = format_js_error(&js_ctx, err);
-                        eprintln!("[JS SYSCALL HOOK ERROR] nr={sys_nr}: {detail}");
-                        None
+                };
+                if let Some(pfn) = pfn {
+                    if let Some(raw_ctx) = current_js_ctx() {
+                        let _uc_guard = ActiveUcGuard::enter(uc);
+                        // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 有效
+                        let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
+                        if let (Ok(func), Ok(cpu_ctx)) =
+                            (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
+                        {
+                            match func.call::<_, Value<'_>>((cpu_ctx, sys_nr as f64)) {
+                                Ok(ret) => {
+                                    if let Some(v) = js_val_to_u64_opt(&js_ctx, &ret) {
+                                        return Some(v);
+                                    }
+                                }
+                                Err(err) => {
+                                    let detail = format_js_error(&js_ctx, err);
+                                    eprintln!("[JS SYSCALL HOOK ERROR] nr={sys_nr}: {detail}");
+                                }
+                            }
+                        }
                     }
                 }
+                prev.as_mut().and_then(|f| f(uc, sys_nr, args))
             }));
             self.syscall_wired = true;
         }
@@ -883,6 +1014,7 @@ impl JsNativeHookTable {
     pub fn detach(&mut self, hook_id: usize, uc: &mut Unicorn<'static, EmuState>) -> bool {
         if let Some(rec) = self.code_hooks.remove(&hook_id) {
             let _ = uc.remove_hook(rec.uc_id);
+            flush_tb_page(uc, rec.begin, rec.end);
             *rec.callback.borrow_mut() = None;
             return true;
         }
@@ -892,9 +1024,17 @@ impl JsNativeHookTable {
             return true;
         }
         if let Some(rec) = self.replace_hooks.remove(&hook_id) {
-            let _ = uc.remove_hook(rec.uc_id);
-            let _ = uc.mem_write(rec.addr, &rec.orig_insn);
-            flush_tb_page(uc, rec.addr, rec.addr);
+            if let Some(uid) = rec.uc_id {
+                let _ = uc.remove_hook(uid);
+            }
+            if rec.external_capture {
+                if let Some(cap) = uc.get_data_mut().capture_replay.as_mut() {
+                    cap.remove_external_replace_hook(rec.addr, hook_id);
+                }
+            } else {
+                let _ = crate::backend::CpuBackend::mem_write(uc, rec.addr, &rec.orig_insn);
+                flush_tb_page(uc, rec.addr, rec.addr);
+            }
             *rec.callback.borrow_mut() = None;
             return true;
         }
@@ -931,9 +1071,17 @@ impl JsNativeHookTable {
             let _ = uc.remove_hook(rec.uc_id);
             *rec.callback.borrow_mut() = None;
         }
-        for (_, rec) in self.replace_hooks.drain() {
-            let _ = uc.remove_hook(rec.uc_id);
-            let _ = uc.mem_write(rec.addr, &rec.orig_insn);
+        for (hook_id, rec) in self.replace_hooks.drain() {
+            if let Some(uid) = rec.uc_id {
+                let _ = uc.remove_hook(uid);
+            }
+            if rec.external_capture {
+                if let Some(cap) = uc.get_data_mut().capture_replay.as_mut() {
+                    cap.remove_external_replace_hook(rec.addr, hook_id);
+                }
+            } else {
+                let _ = crate::backend::CpuBackend::mem_write(uc, rec.addr, &rec.orig_insn);
+            }
             *rec.callback.borrow_mut() = None;
         }
         for (_, rec) in self.attach_hooks.drain() {
@@ -948,21 +1096,27 @@ impl JsNativeHookTable {
         }
         self.syscall_hooks.borrow_mut().clear();
         self.syscall_id_to_nr.clear();
+        self.syscall_wired = false;
         uc.get_data_mut().syscall_interceptor = None;
     }
 
     /// 磁带录制前临时还原所有 `replace_hooks` 的原始指令（防止将补丁 `RET` 永久烘烤进 `.rtape`）
     pub fn temporarily_restore_replace_insns(&self, uc: &mut Unicorn<'static, EmuState>) {
         for rec in self.replace_hooks.values() {
-            let _ = uc.mem_write(rec.addr, &rec.orig_insn);
+            if !rec.external_capture {
+                let _ = crate::backend::CpuBackend::mem_write(uc, rec.addr, &rec.orig_insn);
+            }
         }
     }
 
-    /// 磁带录制/倒带后重新应用所有 `replace_hooks` 的 `RET` 补丁并刷清对应 TB 页
+    /// 磁带录制/倒带或 `reset_capture` 后重新应用所有 `replace_hooks` 的 `RET` 补丁并刷清对应 TB 页
     pub fn reapply_replace_ret_insns(&self, uc: &mut Unicorn<'static, EmuState>) {
         const ARM64_RET_BYTES: [u8; 4] = 0xD65F_03C0u32.to_le_bytes();
         for rec in self.replace_hooks.values() {
-            if uc.mem_write(rec.addr, &ARM64_RET_BYTES).is_ok() {
+            if rec.external_capture {
+                continue;
+            }
+            if crate::backend::CpuBackend::mem_write(uc, rec.addr, &ARM64_RET_BYTES).is_ok() {
                 flush_tb_page(uc, rec.addr, rec.addr);
             }
         }
@@ -1020,7 +1174,9 @@ pub(crate) fn scan_memory<B: BackendWithData<EmuState> + ?Sized>(
     if len == 0 || pattern.is_empty() || (pattern.len() as u64) > len {
         return Vec::new();
     }
-    let end = start.saturating_add(len);
+    let tbi_tag = start & 0xFF00_0000_0000_0000;
+    let canon_start = crate::capture::untag_tbi(start);
+    let end = canon_start.saturating_add(len);
     let pat_len = pattern.len();
     let matcher = crate::mem_match::WildcardMatcher::new(pattern);
     let mut hits = Vec::new();
@@ -1038,7 +1194,7 @@ pub(crate) fn scan_memory<B: BackendWithData<EmuState> + ?Sized>(
     let mut buf: Vec<u8> = Vec::new();
 
     for (r_start, r_limit) in regions {
-        let r_begin = r_start.max(start);
+        let r_begin = r_start.max(canon_start);
         let r_end = r_limit.min(end);
         if r_end <= r_begin || (r_end - r_begin) < pat_len as u64 {
             continue;
@@ -1051,7 +1207,7 @@ pub(crate) fn scan_memory<B: BackendWithData<EmuState> + ?Sized>(
                 continue;
             }
             let _ = matcher.for_each_match(&buf, |rel| {
-                hits.push(r_begin + rel as u64);
+                hits.push(tbi_tag | (r_begin + rel as u64));
                 std::ops::ControlFlow::Continue(())
             });
             continue;
@@ -1072,7 +1228,7 @@ pub(crate) fn scan_memory<B: BackendWithData<EmuState> + ?Sized>(
             }
             let block_base = cursor - carried as u64;
             let _ = matcher.for_each_match(&buf, |rel| {
-                hits.push(block_base + rel as u64);
+                hits.push(tbi_tag | (block_base + rel as u64));
                 std::ops::ControlFlow::Continue(())
             });
 

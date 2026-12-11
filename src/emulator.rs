@@ -61,6 +61,8 @@ pub struct EmuState {
     pub manual_stop: bool,
     /// 二期时间旅行 Hook 触发 `emu_stop()` 时置位，防止同一 PC 后续的 HLE/JNI Code Hook 二次执行
     pub(crate) tt_stopped_at_pc: bool,
+    /// 桌面真机捕获（`.rcap`）回放与 What-If 改参重跑状态
+    pub(crate) capture_replay: Option<crate::capture_replay::CaptureReplayState>,
 }
 
 fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(UcHookId, UcHookId)> {
@@ -84,11 +86,12 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
                         let mut copy_buf = [0u8; crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES];
                         let n = (ev.len as usize)
                             .min(crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES);
-                        let copy_len = if uc.mem_read(ev.dst, &mut copy_buf[..n]).is_ok() {
-                            n
-                        } else {
-                            0
-                        };
+                        let copy_len =
+                            if CpuBackend::mem_read(uc, ev.dst, &mut copy_buf[..n]).is_ok() {
+                                n
+                            } else {
+                                0
+                            };
                         let tracer = &mut uc.get_data_mut().tracer;
                         tracer.record_hle_event(ev);
                         if copy_len > 0 {
@@ -319,6 +322,7 @@ impl AndroidEmulatorBuilder {
             syscall_interceptor: None,
             manual_stop: false,
             tt_stopped_at_pc: false,
+            capture_replay: None,
         };
         let mut engine: CpuEngine<EmuState> = match self.backend {
             BackendKind::Unicorn => CpuEngine::Unicorn(Unicorn::new_with_data(
@@ -397,6 +401,7 @@ impl AndroidEmulatorBuilder {
         state.syscall_interceptor = None;
         state.manual_stop = false;
         state.tt_stopped_at_pc = false;
+        state.capture_replay = None;
 
         // 3. Unicorn 后端挂载 Syscall / HLE / JNI Hook；非 Unicorn 后端通过 SVC #imm16 统一外部循环分派
         let (trampoline_hook_id, jni_hook_id) = if let Some(uc) = engine.as_unicorn_mut() {
@@ -431,6 +436,7 @@ impl AndroidEmulatorBuilder {
             jni_hook_id,
             trace_code_hook: None,
             trace_mem_hook: None,
+            capture_mem_hook: None,
             tt_recorder: None,
             exec_timeout_us: 0,
             max_instructions: 0,
@@ -457,6 +463,7 @@ pub struct AndroidEmulator {
     jni_hook_id: Option<UcHookId>,
     trace_code_hook: Option<UcHookId>,
     trace_mem_hook: Option<UcHookId>,
+    capture_mem_hook: Option<UcHookId>,
     tt_recorder: Option<crate::timetravel::ActiveTimeTravelRecorder>,
     exec_timeout_us: u64,
     max_instructions: usize,
@@ -1305,6 +1312,12 @@ impl AndroidEmulator {
                 "时间旅行录制进行中禁止调用 seek_tape".to_string(),
             ));
         }
+        if self.has_capture() {
+            return Err(EmuError::Backend(
+                "已加载 .rcap 真机捕获现场的模拟器禁止调用 seek_tape（请使用 reset_capture 或通过 TimeTravelPlayer 打开 .rtape）"
+                    .to_string(),
+            ));
+        }
         let (info, state) = tape.materialize(selector)?;
         self.apply_tape_state(state)?;
         Ok(info)
@@ -1319,6 +1332,12 @@ impl AndroidEmulator {
         if self.tt_recorder.is_some() {
             return Err(EmuError::Backend(
                 "时间旅行录制进行中禁止调用 seek_tape_file".to_string(),
+            ));
+        }
+        if self.has_capture() {
+            return Err(EmuError::Backend(
+                "已加载 .rcap 真机捕获现场的模拟器禁止调用 seek_tape_file（请使用 reset_capture 或通过 TimeTravelPlayer 打开 .rtape）"
+                    .to_string(),
             ));
         }
         let tape = Tape::load_file(path)?;
@@ -1671,5 +1690,118 @@ impl AndroidEmulator {
 
     pub fn linker(&self) -> &DynamicLinker {
         &self.linker
+    }
+
+    /// 从磁盘 `.rcap` 真机捕获文件构建桌面回放 / What-If 模拟器（Unicorn 后端）。
+    pub fn from_capture(
+        path: &Path,
+        opts: crate::capture_replay::CaptureLoadOptions,
+    ) -> anyhow::Result<Self> {
+        let archive = crate::capture::CaptureArchive::load_file(path)?;
+        Self::from_loaded_capture(archive, opts)
+    }
+
+    /// 从已解码的 `CaptureArchive` 构建桌面回放 / What-If 模拟器（Unicorn 后端）。
+    pub fn from_loaded_capture(
+        archive: crate::capture::CaptureArchive,
+        opts: crate::capture_replay::CaptureLoadOptions,
+    ) -> anyhow::Result<Self> {
+        Self::from_loaded_capture_with_handler(archive, opts, Box::new(DefaultJniHandler))
+    }
+
+    /// 从已解码的 `CaptureArchive` 与自定义 `JniHandler`（如 JS `JsJniHandler`）构建桌面回放 / What-If 模拟器。
+    pub fn from_loaded_capture_with_handler(
+        archive: crate::capture::CaptureArchive,
+        opts: crate::capture_replay::CaptureLoadOptions,
+        jni_handler: Box<dyn JniHandler>,
+    ) -> anyhow::Result<Self> {
+        let pkg = opts
+            .package_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if archive.meta.package_name.is_empty() {
+                    None
+                } else {
+                    Some(archive.meta.package_name.clone())
+                }
+            })
+            .unwrap_or_else(|| "com.example.capture".to_string());
+        let mut emu = Self::builder()
+            .backend(BackendKind::Unicorn)
+            .package_name(pkg)
+            .jni_handler(jni_handler)
+            .build()?;
+
+        let policy = opts
+            .policy
+            .unwrap_or_else(|| crate::capture_replay::EscapePolicy::for_mode(opts.mode));
+        let entry_cpu = archive.entry_cpu.clone();
+        let archive_arc = std::sync::Arc::new(archive);
+        let state = crate::capture_replay::CaptureReplayState::new(
+            std::sync::Arc::clone(&archive_arc),
+            opts.mode,
+            policy,
+        );
+
+        let hook_id = {
+            let uc = emu.uc_mut();
+            uc.get_data_mut().capture_replay = Some(state);
+            crate::capture_replay::CaptureReplayState::map_initial_pages(uc)?;
+            let hid = crate::capture_replay::attach_capture_mem_hook(uc)?;
+            uc.get_data_mut().syscall_interceptor =
+                Some(crate::capture_replay::build_capture_syscall_interceptor());
+            crate::capture_replay::load_capture_cpu_state(uc, &entry_cpu)?;
+            hid
+        };
+        emu.capture_mem_hook = Some(hook_id);
+        Ok(emu)
+    }
+
+    /// 是否已加载 `.rcap` 真机捕获现场。
+    pub fn has_capture(&self) -> bool {
+        self.engine.get_data().capture_replay.is_some()
+    }
+
+    /// 返回当前加载的 `.rcap` 回放模式（未加载捕获时返回 `None`）。
+    pub fn capture_mode(&self) -> Option<crate::capture_replay::CaptureReplayMode> {
+        self.engine
+            .get_data()
+            .capture_replay
+            .as_ref()
+            .map(|c| c.mode)
+    }
+
+    /// 返回当前加载的 `.rcap` 归档引用。
+    pub fn capture_archive(&self) -> Option<&crate::capture::CaptureArchive> {
+        self.engine
+            .get_data()
+            .capture_replay
+            .as_ref()
+            .map(|c| c.archive.as_ref())
+    }
+
+    /// 返回当前 `.rcap` 回放/重跑统计信息。
+    pub fn capture_stats(&self) -> Option<crate::capture_replay::CaptureReplayStats> {
+        self.engine
+            .get_data()
+            .capture_replay
+            .as_ref()
+            .map(|c| c.stats.clone())
+    }
+
+    /// 毫秒级复位到 `.rcap` 捕获入口现场（原地还原所有 4KB 页与入口寄存器），供高频 What-If 改参重跑。
+    pub fn reset_capture(&mut self) -> anyhow::Result<()> {
+        let uc = self.uc_mut();
+        crate::capture_replay::CaptureReplayState::reset_to_entry(uc)
+    }
+
+    /// 从当前捕获 CPU 状态恢复执行至返回哨兵（绝不覆盖 `SP`/`X0..X7`/`X18`/`TPIDR_EL0`）。
+    pub fn resume_captured(
+        &mut self,
+        opts: crate::capture_replay::CaptureResumeOptions,
+    ) -> anyhow::Result<crate::capture_replay::CaptureResumeResult> {
+        let uc = self.uc_mut();
+        crate::capture_replay::drive_capture_execution(uc, &opts)
     }
 }

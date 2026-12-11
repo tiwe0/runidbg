@@ -45,7 +45,7 @@
 - **OLLVM & Bytecode VM Assistant** — Auto-detects dispatch loops, 4B/8B jump tables, bytecode PCs, handler distributions & relocated regfile diffs (with `--seq-range` windowing), paired with live `watchRegfile` and word decoding.
 - **`.rtape` Time-Travel Debugging** — Sparse 4KB dirty-page checkpoints & 4-backend relay (fast boot on Hyper/Dynarmic → record on Unicorn), bit-exact JS-free replay & reverse GDB watchpoints.
 - **QuickJS Scripting & Built-In Multi-Core RPC** — Zero-config Frida-style hooks with `runidbg.d.ts`; out-of-the-box `tokio + axum` lock-free worker pool (`1,141 QPS`), hot reload, `/metrics` & embedded dark Web UI (with `Functions`, `Strings` & `Opcode` toggle).
-- **Built-In MCP AI Reversing Loop** — Native stdio & Streamable HTTP server with **45 tools** (including `emu_set_time`/`emu_get_time`, `gui_get_context`/`gui_annotate`, `trace_strings`, `trace_funcs`, `emu_asm`, `trace_decompile`, `trace_mem` & `trace_diff` taint linkage), `EnvDiag` auto-patcher & lightweight DEX index for Claude / Cursor / Codex.
+- **Built-In MCP AI Reversing Loop** — Native stdio & Streamable HTTP server with **49 tools** (including `.rcap` on-device snapshot replay & What-If tools `capture_info`/`emu_load_capture`/`emu_resume_capture`/`emu_reset_capture`, `emu_set_time`/`emu_get_time`, `gui_get_context`/`gui_annotate`, `trace_strings`, `trace_funcs`, `emu_asm`, `trace_decompile`, `trace_mem` & `trace_diff` taint linkage), `EnvDiag` auto-patcher & lightweight DEX index for Claude / Cursor / Codex.
 
 ---
 
@@ -82,7 +82,7 @@ runidbg-cli triage     ./traces/ --json                                         
 runidbg-cli pack       trace.idx --base 0x40000000 --out trace.rtrace               # Trim zero-pad & pack single-file .rtrace
 runidbg-cli mem        trace.rtrace --addr 0x50006170 --len 576 --at 1820000        # Reconstruct memory at any seq
 runidbg-cli ui         session.rtape --open                                         # Dark Web UI Time-Travel Cockpit
-runidbg-cli mcp        --cwd .                                                      # Launch MCP server (45 tools)
+runidbg-cli mcp        --cwd .                                                      # Launch MCP server (49 tools)
 ```
 
 ---
@@ -177,7 +177,7 @@ flowchart LR
 | Document | Covers |
 | :--- | :--- |
 | [**Full Guide (中文)**](./docs/GUIDE.md) | Backend builds & signing, `runidbg-zygisk` on-device hybrid tracing, QuickJS API, `good64` assembler & Inline Hook, Trace / Taint / Slice-to-C / Diff / VM, `.rtape` time-travel & GDB RSP |
-| [**AI Agent Skill**](./skills/runidbg/SKILL.md) | Standard `v0.7.0` agent skill package for Antigravity / Claude / Cursor / Codex (`npx skills add tiwe0/runidbg`), covering offline/on-device Zygisk & Frida tracing, JNI object/array & ns-clock workflows, VMP & crypto playbooks, and 45 MCP tools |
+| [**AI Agent Skill**](./skills/runidbg/SKILL.md) | Standard `v0.7.0` agent skill package for Antigravity / Claude / Cursor / Codex (`npx skills add tiwe0/runidbg`), covering offline/on-device Zygisk & Frida tracing, `.rcap` replay & What-If, JNI object/array & ns-clock workflows, VMP & crypto playbooks, and 49 MCP tools |
 | [**GitHub Releases**](https://github.com/tiwe0/runidbg/releases) | Prebuilt desktop binaries for all platforms, `runidbg-zygisk` flashable zip + `SHA256SUMS.txt` |
 
 ---

@@ -2,9 +2,10 @@
 
 (function (global) {
   function toAddr(v) {
-    if (typeof v === "bigint") return Number(v);
+    if (typeof v === "bigint") return v;
     if (typeof v === "number") return v;
-    throw new TypeError("Expected number or bigint address/argument, got " + typeof v);
+    if (typeof v === "string") return v;
+    throw new TypeError("Expected number, bigint, or hex string address/argument, got " + typeof v);
   }
 
   function formatArg(v) {
@@ -500,7 +501,7 @@
           return __native.memReadU64(emuId, toAddr(addr));
         },
         writeU64(addr, val) {
-          __native.memWriteU64(emuId, toAddr(addr), BigInt(val));
+          __native.memWriteU64(emuId, toAddr(addr), val);
         },
         // V2: scan & patch
         scan(start, len, pattern) {
@@ -686,6 +687,9 @@
           },
           dump() {
             return __native.regDump(emuId);
+          },
+          dumpHex() {
+            return __native.regDumpHex(emuId);
           },
         },
         hook: {
@@ -1039,6 +1043,9 @@
           describeObject(ref) {
             return __native.jniDescribeObject(emuId, toAddr(ref));
           },
+          bindHandle(handle, value) {
+            return __native.jniBindHandle(emuId, handle, value);
+          },
           trace: {
             start(opts = {}) {
               const maxStrLen = opts && opts.maxStrLen !== undefined ? Number(opts.maxStrLen) : 64;
@@ -1292,6 +1299,39 @@
           );
           currentTapeCheckpoint = info;
           return info;
+        },
+        resume(opts) {
+          if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
+            throw new TypeError("emu.resume(opts) expects an options object");
+          }
+          const safeOpts = opts || {};
+          if (safeOpts.verify !== undefined && typeof safeOpts.verify !== "boolean") {
+            throw new TypeError("emu.resume: verify must be a boolean");
+          }
+          if (safeOpts.verifyExit !== undefined && typeof safeOpts.verifyExit !== "boolean") {
+            throw new TypeError("emu.resume: verifyExit must be a boolean");
+          }
+          if (
+            safeOpts.verify !== undefined &&
+            safeOpts.verifyExit !== undefined &&
+            safeOpts.verify !== safeOpts.verifyExit
+          ) {
+            throw new RangeError("emu.resume: conflicting verify and verifyExit options");
+          }
+          const verifyExit =
+            safeOpts.verifyExit !== undefined
+              ? safeOpts.verifyExit
+              : safeOpts.verify !== undefined
+              ? safeOpts.verify
+              : false;
+          const maxInsns = safeOpts.maxInstructions !== undefined ? safeOpts.maxInstructions : 0;
+          return __native.emuResumeCapture(emuId, maxInsns, verifyExit);
+        },
+        resetCapture() {
+          __native.emuResetCapture(emuId);
+        },
+        captureStats() {
+          return __native.emuCaptureStats(emuId);
         },
         heapLayout(limit = 512) {
           return __native.memHeapLayout(emuId, Number(limit));
@@ -1803,6 +1843,32 @@
     },
     inspectTape(path) {
       return __native.emuInspectTape(String(path));
+    },
+    inspectCapture(path) {
+      return __native.emuInspectCapture(String(path));
+    },
+    loadCapture(path, opts = {}) {
+      if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
+        throw new TypeError("Emu.loadCapture(path, opts): opts 必须为普通对象");
+      }
+      const safeOpts = opts && typeof opts === "object" ? opts : {};
+      const parsedClock = parseClockOpts(safeOpts);
+      const mode = safeOpts.mode !== undefined && safeOpts.mode !== null ? String(safeOpts.mode) : "deterministic";
+      let escapePolicy = null;
+      if (safeOpts.escapePolicy !== undefined && safeOpts.escapePolicy !== null) {
+        if (typeof safeOpts.escapePolicy !== "object" || Array.isArray(safeOpts.escapePolicy)) {
+          throw new TypeError("Emu.loadCapture: opts.escapePolicy 必须为普通对象");
+        }
+        escapePolicy = safeOpts.escapePolicy;
+      }
+      const packageName =
+        safeOpts.packageName !== undefined && safeOpts.packageName !== null
+          ? String(safeOpts.packageName)
+          : null;
+      const res = __native.emuLoadCapture(String(path), mode, escapePolicy, packageName);
+      const handle = buildEmuHandle(res.emuId, safeOpts, null, parsedClock);
+      handle.captureSummary = res.summary;
+      return handle;
     },
     openTimeTravel(path) {
       const info = __native.ttOpen(String(path));

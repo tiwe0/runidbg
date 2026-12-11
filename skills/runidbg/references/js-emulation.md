@@ -123,6 +123,25 @@ emu.jni.hookMethod("pkg/TargetObj", {
 - **Built-in JDK & Kotlin models**: `String` (`toCharArray`, `getChars`, `getBytes`, `valueOf`/`copyValueOf` including `([CII)` slicing, `new String([C)`/`([CII)`/`([B)`/`([BII)`), `StringBuilder`/`StringBuffer`, `System.arraycopy` (overlap-safe), `Arrays.copyOf`/`copyOfRange`/`equals`/`fill`, `array.clone()`, `ArrayList`/`HashMap`, `Base64`, `Random`, `Date`, `System.currentTimeMillis`/`nanoTime`, `SystemClock.*`, `Settings$Secure`, `kotlin/Lazy`, `kotlin/Pair`/`Triple`, `CollectionsKt`, `StringsKt`.
 - **Troubleshooting `getBytes(ref) === null`**: check `emu.jni.describeObject(ref)` — `getBytes` reads committed `JObject::ByteArray` (`[B`) handles; `NewDirectByteBuffer` objects report `{ className: "java/nio/DirectByteBuffer", kind: "directBuffer" }` (read via `emu.mem.readBytes`), and writes through `GetByteArrayElements` only flush back on `ReleaseByteArrayElements` (`0` or `JNI_COMMIT`).
 
+### On-Device `.rcap` Desktop Replay & What-If Re-execution
+```javascript
+const summary = Emu.inspectCapture("./sign_hit0.rcap");
+// 1. 1:1 deterministic replay (zero Android env setup, bit-exact exit verification)
+const det = Emu.loadCapture("./sign_hit0.rcap", { mode: "deterministic" });
+const r0 = det.resume({ verifyExit: true });
+console.log("1:1 x0 =", r0.x0Hex, "verified =", r0.verify?.matched);
+
+// 2. What-If / Hybrid re-execution: libc/zlib -> desktop HLE, bound/new JNI handles -> desktop JniVm,
+//    unmodified opaque ART handles -> recorded fallback
+const emu = Emu.loadCapture("./sign_hit0.rcap", { mode: "hybrid" });
+for (const payload of [new Uint8Array([1, 2, 3]), new Uint8Array([9, 8, 7, 6])]) {
+  emu.resetCapture(); // <1ms in-place 4KB page & register restore
+  emu.jni.bindHandle(0xb400007a90002222n, payload); // 64-bit BigInt safe!
+  const res = emu.resume();
+  console.log("what-if x0 =", res.x0Hex, res.stats);
+}
+```
+
 ---
 
 ## 3. Full Trace Capture & Offline JS Querying
